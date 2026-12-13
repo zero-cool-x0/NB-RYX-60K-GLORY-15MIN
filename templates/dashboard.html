@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>𝗡𝗕.𝗥𝗬𝗫 — Panel</title>
+<title>𝗚𝗟𝗢𝗥𝗜𝗫 — Panel</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
 <style>
@@ -483,8 +483,8 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
 
 <div class="topbar">
     <div class="tb-left">
-        <div class="tb-logo"><img src="/assets/logo.png" alt="NB.RYX"></div>
-        <div class="tb-brand">𝗡𝗕.<span>𝗥𝗬𝗫</span></div>
+        <div class="tb-logo"><img src="/assets/logo.png" alt="GLORIX"></div>
+        <div class="tb-brand">𝗚𝗟𝗢<span>𝗥𝗜𝗫</span></div>
         <div class="tb-pill pro-badge" aria-label="PRO badge"><i class="fa-solid fa-crown pro-mark" aria-hidden="true"></i><span>PRO</span></div>
     </div>
     <div class="tb-right">
@@ -591,7 +591,7 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
             <div class="card-head"><div class="card-ic"><i class="fa-solid fa-ticket"></i></div>
                 <div class="card-title">Redeem Coupon</div></div>
             <div class="field" style="margin-bottom:12px"><label>Coupon Code</label>
-                <input id="coupon-input" type="text" placeholder="NB.RYX-XXXXXXXX" style="text-transform:uppercase"></div>
+                <input id="coupon-input" type="text" placeholder="GLORIX-XXXXXXXX" style="text-transform:uppercase"></div>
             <button class="launch-btn" onclick="redeemCoupon()">
                 <i class="fa-solid fa-check"></i> Redeem Code</button>
             <div id="redeem-msg" class="msg"></div>
@@ -1127,7 +1127,7 @@ function renderClanBundleParts(cid, clanTeams, accs, logs, statsData){
     const clanName = cInfo.clan_name || first.clan_name || ("Guild " + cid);
     const region = String(cInfo.region || first.region || "BD").toUpperCase();
     const lv = Number(cInfo.level || 1);
-    const slogan = cInfo.slogan || "NB.RYX Automated Glory Squad";
+    const slogan = cInfo.slogan || "GLORIX Automated Glory Squad";
     const membersNum = Number(cInfo.member_count || 0), capacity = Number(cInfo.capacity || 55);
     const captainUid = cInfo.captain_uid ? String(cInfo.captain_uid) : "—";
     const clanTotalGlory = Number(cInfo.total_glory || 0), clanWeeklyGlory = Number(cInfo.weekly_glory || 0), weeklyGained = Number(cInfo.weekly_gained || 0);
@@ -1169,7 +1169,7 @@ function renderClanBundleParts(cid, clanTeams, accs, logs, statsData){
         <div class="clan-hero">
             <div class="ch-pill"><i class="fa-solid fa-star"></i>${activeMatchesSum > 0 ? `${activeMatchesSum} LIVE MATCHES` : `${clanTeams.length} SQUAD${clanTeams.length > 1 ? "S" : ""}`}</div>
             <div class="ch-top"><div class="ch-left">
-                <div class="ch-avatar"><img src="/assets/logo.png" alt="NB.RYX"><span class="lv">LV.${lv}</span></div>
+                <div class="ch-avatar"><img src="/assets/logo.png" alt="GLORIX"><span class="lv">LV.${lv}</span></div>
                 <div style="min-width:0">
                     <div class="ch-title">${esc(clanName)}</div>
                     ${slogan ? `<div class="ch-slogan">"${esc(slogan)}"</div>` : ""}
@@ -1602,14 +1602,14 @@ async function copySquadValue(button){
 
 function downloadSquadInfo(){
     if(!currentSquadExport||!currentSquadExport.bots.length){toast("No squad data to download","error");return;}
-    const lines=["NB.RYX — SQUAD INFO","Guild ID: "+currentSquadExport.clanId,"",...currentSquadExport.bots.flatMap((bot,index)=>[
+    const lines=["GLORIX — SQUAD INFO","Guild ID: "+currentSquadExport.clanId,"",...currentSquadExport.bots.flatMap((bot,index)=>[
         "BOT "+(index+1),"Name: "+bot.nickname,"Level: "+bot.level,"Region: "+bot.region,
         "Account ID: "+bot.account_id,"UID: "+bot.auth_uid,"Password: "+bot.password,"JWT Token: "+bot.token,""
     ])];
     const blob=new Blob([String.fromCharCode(65279)+lines.join(String.fromCharCode(13,10))],{type:"text/plain;charset=utf-8"});
     const url=URL.createObjectURL(blob),link=document.createElement("a");
     const safeId=currentSquadExport.clanId.replace(/[^a-z0-9_-]/gi,"_");
-    link.href=url;link.download="NB.RYX-Squad-"+(safeId||"info")+".txt";link.style.display="none";
+    link.href=url;link.download="GLORIX-Squad-"+(safeId||"info")+".txt";link.style.display="none";
     document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1200);
     toast("Squad info file downloaded","success");
 }

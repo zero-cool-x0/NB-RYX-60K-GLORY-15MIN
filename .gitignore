@@ -1,0 +1,15 @@
+.env
+__pycache__/
+*.pyc
+# Runtime data created by the app - keep out of GitHub
+accounts.json
+token_cache.json
+devices.json
+glory.json
+clan_history.json
+users.json
+coupons.json
+notices.json
+settings.json
+data/
+teams/

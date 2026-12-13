@@ -642,15 +642,31 @@ let _admTouchUntil = 0;
 window.addEventListener("touchmove", ()=>{ _admTouchUntil = Date.now() + 900; }, {passive:true});
 window.addEventListener("scroll", ()=>{ if(window.innerWidth <= 768) _admTouchUntil = Date.now() + 700; }, {passive:true});
 
+let _admInterval = null;
 function showAdminContent(){
     document.getElementById("login-screen").style.display = "none";
     document.getElementById("admin-content").style.display = "block";
     refreshAll();
-    setInterval(()=>{
+    if(_admInterval) clearInterval(_admInterval);
+    _admInterval = setInterval(()=>{
         if(document.visibilityState !== "visible") return;
         if(Date.now() < _admTouchUntil) return;
         refreshAll();
     }, 8000);
+}
+function showLoginScreen(msg){
+    if(_admInterval){ clearInterval(_admInterval); _admInterval = null; }
+    document.getElementById("admin-content").style.display = "none";
+    document.getElementById("login-screen").style.display = "flex";
+    const err = document.getElementById("lg-err");
+    if(err && msg){ err.textContent = msg; err.style.display = "block"; }
+}
+function admAuthLost(d){
+    if(d && d.ok === false && /unauthorized|not logged in/i.test(String(d.error || ""))){
+        showLoginScreen("Session expired — abar login koro");
+        return true;
+    }
+    return false;
 }
 
 async function refreshAll(){
@@ -673,7 +689,7 @@ async function loadStats(){
     try{
         const r = await fetch("/api/admin/stats");
         const d = await r.json();
-        if(!d.ok) return;
+        if(!d.ok){ admAuthLost(d); return; }
         if(d.role || d.is_owner !== undefined) setRoleBadge(d.role, d.is_owner);
         document.getElementById("st-users").innerText = d.total_users;
         document.getElementById("st-credits").innerText = d.total_credits;
@@ -950,7 +966,12 @@ async function loadPayments(){
     try{
         const r = await fetch("/api/admin/payments");
         const d = await r.json();
-        if(!d.ok) return;
+        if(!d.ok){
+            if(admAuthLost(d)) return;
+            const m = document.getElementById("pay-msg");
+            if(m){ m.className = "msg err"; m.textContent = d.error || "Payments load hoy nai"; }
+            return;
+        }
         const st = d.settings || {};
         const ae = document.activeElement;
         const editing = ae && /^buy-/.test(ae.id || "");

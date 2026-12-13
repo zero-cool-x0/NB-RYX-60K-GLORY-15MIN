@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NB.RYX — Fast & Stable Guest Account Generator, Bio Updater & Clan Join Helper
+GLORIX — Fast & Stable Guest Account Generator, Bio Updater & Clan Join Helper
 - Direct-IP Smart Sequential Pacing & Debounced 429 Circuit Breaker
 - Rotating HTTP/HTTPS Proxy Support + Auto Dead-Proxy Cooldown
 - Legacy + v2 Token Grant Fallback, Reliable GetLoginData & Clan Join Retries
@@ -108,7 +108,7 @@ class Config:
         "SAC": "es", "LK": "en", "VN": "vi", "BR": "pt", "NA": "en"
     }
 
-    BRAND = "NB.RYX"
+    BRAND = "GLORIX"
     PASSWORD_PREFIX = "ABIR"
     NICK_PREFIX = "ᴀʙɪʀ"
 
@@ -1802,5 +1802,5 @@ class AccountGenerator:
         if not results and errs:
             cls.last_error = errs[-1]
             _emit(f"[DIAG] Upstream reason: {errs[-1]}")
-        _emit(f"Generated {len(results)}/{target_count} NB.RYX accounts successfully.")
+        _emit(f"Generated {len(results)}/{target_count} GLORIX accounts successfully.")
         return results

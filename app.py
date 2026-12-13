@@ -95,6 +95,7 @@ GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
 COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
+PAYMENTS_FILE = os.path.join(CURRENT_DIR, "payments.json")
 NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
 SETTINGS_FILE = os.path.join(CURRENT_DIR, "settings.json")
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
@@ -411,6 +412,12 @@ def load_settings() -> dict:
         "match_idle_timeout": 15.0,    # Fast match cycle turnover
         "match_search_timeout": 28.0,  # Fast re-queue on stalled search
         "token_cache_ttl": 21600,
+        "bkash_enabled": True,
+        "bkash_number": "",
+        "bkash_type": "Personal",
+        "bkash_price": 50,
+        "bkash_credits": 4,
+        "support_link": "",
     }
     with _DATA_LOCK:
         if not os.path.exists(SETTINGS_FILE):
@@ -434,6 +441,73 @@ def save_settings(settings: dict) -> None:
             os.replace(tmp, SETTINGS_FILE)
         except Exception:
             pass
+
+
+# ==================== BKASH BUY / PAYMENTS ====================
+def get_buy_settings() -> dict:
+    st = load_settings()
+
+    def _int(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(st.get(key, default))))
+        except Exception:
+            return default
+
+    number = re.sub(r"\D", "", str(st.get("bkash_number") or ""))
+    if number.startswith("880") and len(number) == 13:
+        number = "0" + number[3:]
+    btype = str(st.get("bkash_type") or "Personal").strip().title()
+    if btype not in ("Personal", "Agent", "Merchant"):
+        btype = "Personal"
+    support = str(st.get("support_link") or "").strip()
+    if support and not support.startswith("https://"):
+        support = ""
+    configured = len(number) == 11
+    return {
+        "enabled": bool(st.get("bkash_enabled", True)) and configured,
+        "enabled_raw": bool(st.get("bkash_enabled", True)),
+        "configured": configured,
+        "number": number,
+        "type": btype,
+        "price": _int("bkash_price", 50, 1, 100000),
+        "credits": _int("bkash_credits", 4, 1, 10000),
+        "support_link": support,
+    }
+
+
+def load_payments() -> list:
+    with _DATA_LOCK:
+        if not os.path.exists(PAYMENTS_FILE):
+            return []
+        try:
+            with open(PAYMENTS_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                return d if isinstance(d, list) else []
+        except Exception:
+            return []
+
+
+def save_payments(payments: list):
+    with _DATA_LOCK:
+        tmp = PAYMENTS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payments, f, indent=2)
+        os.replace(tmp, PAYMENTS_FILE)
+
+
+def _public_payment(p: dict) -> dict:
+    return {
+        "id": p.get("id", ""),
+        "username": p.get("username", ""),
+        "sender_number": p.get("sender_number", ""),
+        "trxid": p.get("trxid", ""),
+        "amount": p.get("amount", 0),
+        "credits": p.get("credits", 0),
+        "status": p.get("status", "pending"),
+        "created": p.get("created", 0),
+        "decided_at": p.get("decided_at"),
+        "decided_by": p.get("decided_by"),
+    }
 
 
 def apply_engine_settings_from_disk() -> None:
@@ -4393,6 +4467,184 @@ async def api_admin_add_credits(request):
     return aiohttp.web.json_response({"ok": True, "new_balance": new_bal})
 
 
+async def api_buy_info(request):
+    s = _current_user(request)
+    if not s:
+        return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
+    buy = get_buy_settings()
+    uname = s.get("username", "")
+    payments = load_payments()
+    mine = [_public_payment(p) for p in payments if p.get("username") == uname]
+    mine.sort(key=lambda p: p.get("created", 0), reverse=True)
+    users = load_users()
+    balance = users.get(uname, {}).get("credits", 0)
+    return aiohttp.web.json_response({
+        "ok": True,
+        "enabled": buy["enabled"],
+        "configured": buy["configured"],
+        "number": buy["number"],
+        "type": buy["type"],
+        "price": buy["price"],
+        "credits": buy["credits"],
+        "support_link": buy["support_link"],
+        "balance": balance,
+        "can_buy": uname not in ("__admin__", "__owner__"),
+        "my_requests": mine[:10],
+    })
+
+
+async def api_buy_request(request):
+    s = _current_user(request)
+    if not s:
+        return aiohttp.web.json_response({"ok": False, "error": "Not logged in"})
+    uname = s.get("username", "")
+    if uname in ("__admin__", "__owner__"):
+        return aiohttp.web.json_response({"ok": False, "error": "Admin/Owner already has unlimited credits"})
+    buy = get_buy_settings()
+    if not buy["enabled"]:
+        return aiohttp.web.json_response({"ok": False, "error": "Buy option ekhono chalu hoy nai. Admin bKash number set korle chalu hobe."})
+    try:
+        body = await request.json()
+    except Exception:
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid request"})
+    sender = re.sub(r"\D", "", str(body.get("sender_number") or ""))
+    if sender.startswith("880") and len(sender) == 13:
+        sender = "0" + sender[3:]
+    if not re.fullmatch(r"01[3-9]\d{8}", sender):
+        return aiohttp.web.json_response({"ok": False, "error": "Sothik bKash sender number dau (11 digit, 01 diye shuru)"})
+    trxid = re.sub(r"[^A-Z0-9]", "", str(body.get("trxid") or "").upper())
+    if not (8 <= len(trxid) <= 12):
+        return aiohttp.web.json_response({"ok": False, "error": "Sothik TrxID dau (bKash SMS/app theke copy koro)"})
+    with _DATA_LOCK:
+        payments = load_payments()
+        for p in payments:
+            if p.get("trxid") == trxid and p.get("status") in ("pending", "approved"):
+                return aiohttp.web.json_response({"ok": False, "error": "Ei TrxID diye agei request kora hoyeche"})
+        pending_mine = [p for p in payments if p.get("username") == uname and p.get("status") == "pending"]
+        if len(pending_mine) >= 3:
+            return aiohttp.web.json_response({"ok": False, "error": "Tomar 3 ta request pending ache. Admin approve korle abar try koro."})
+        rec = {
+            "id": secrets.token_hex(6),
+            "username": uname,
+            "sender_number": sender,
+            "trxid": trxid,
+            "amount": buy["price"],
+            "credits": buy["credits"],
+            "status": "pending",
+            "created": time.time(),
+            "decided_at": None,
+            "decided_by": None,
+        }
+        payments.append(rec)
+        save_payments(payments)
+    bot_state.log(f"[BKASH] New payment request: {uname} TrxID {trxid} ({buy['price']} BDT -> {buy['credits']} credits)", "info")
+    return aiohttp.web.json_response({"ok": True, "request": _public_payment(rec), "message": "Request pathano hoyeche. Admin approve korlei credits add hobe."})
+
+
+async def api_admin_payments(request):
+    s = _current_user(request)
+    if not s or not s.get("is_admin"):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=403)
+    buy = get_buy_settings()
+    payments = [_public_payment(p) for p in load_payments()]
+    payments.sort(key=lambda p: p.get("created", 0), reverse=True)
+    pending = [p for p in payments if p.get("status") == "pending"]
+    approved = [p for p in payments if p.get("status") == "approved"]
+    return aiohttp.web.json_response({
+        "ok": True,
+        "settings": {
+            "bkash_enabled": buy["enabled_raw"],
+            "configured": buy["configured"],
+            "bkash_number": buy["number"],
+            "bkash_type": buy["type"],
+            "bkash_price": buy["price"],
+            "bkash_credits": buy["credits"],
+            "support_link": buy["support_link"],
+        },
+        "payments": payments[:100],
+        "pending_count": len(pending),
+        "approved_count": len(approved),
+        "approved_amount": sum(int(p.get("amount", 0)) for p in approved),
+    })
+
+
+async def api_admin_payment_settings(request):
+    s = _current_user(request)
+    if not s or not s.get("is_admin"):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid request"}, status=400)
+    number = re.sub(r"\D", "", str(body.get("bkash_number") or ""))
+    if number.startswith("880") and len(number) == 13:
+        number = "0" + number[3:]
+    if number and not re.fullmatch(r"01[3-9]\d{8}", number):
+        return aiohttp.web.json_response({"ok": False, "error": "bKash number sothik na (11 digit, 01 diye shuru)"}, status=400)
+    btype = str(body.get("bkash_type") or "Personal").strip().title()
+    if btype not in ("Personal", "Agent", "Merchant"):
+        btype = "Personal"
+    support = str(body.get("support_link") or "").strip()
+    if support and not support.startswith("https://"):
+        return aiohttp.web.json_response({"ok": False, "error": "Support link https:// diye shuru hote hobe"}, status=400)
+    try:
+        price = max(1, min(100000, int(body.get("bkash_price", 50))))
+        credits = max(1, min(10000, int(body.get("bkash_credits", 4))))
+    except (TypeError, ValueError):
+        return aiohttp.web.json_response({"ok": False, "error": "Price/Credits number hote hobe"}, status=400)
+    settings = load_settings()
+    settings["bkash_enabled"] = bool(body.get("bkash_enabled", True))
+    settings["bkash_number"] = number
+    settings["bkash_type"] = btype
+    settings["bkash_price"] = price
+    settings["bkash_credits"] = credits
+    settings["support_link"] = support
+    save_settings(settings)
+    bot_state.log(f"[BKASH] Buy settings updated: {price} BDT = {credits} credits, number {'set' if number else 'cleared'}", "success")
+    return aiohttp.web.json_response({"ok": True, "settings": get_buy_settings()})
+
+
+async def api_admin_payment_action(request):
+    s = _current_user(request)
+    if not s or not s.get("is_admin"):
+        return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid request"}, status=400)
+    pid = str(body.get("id") or "").strip()
+    action = str(body.get("action") or "").strip().lower()
+    if action not in ("approve", "reject"):
+        return aiohttp.web.json_response({"ok": False, "error": "Invalid action"}, status=400)
+    with _DATA_LOCK:
+        payments = load_payments()
+        rec = next((p for p in payments if p.get("id") == pid), None)
+        if not rec:
+            return aiohttp.web.json_response({"ok": False, "error": "Payment request not found"})
+        if rec.get("status") != "pending":
+            return aiohttp.web.json_response({"ok": False, "error": f"Ei request already {rec.get('status')}"})
+        new_balance = None
+        if action == "approve":
+            users = load_users()
+            uname = rec.get("username", "")
+            if uname not in users:
+                return aiohttp.web.json_response({"ok": False, "error": "User not found (account deleted?)"})
+            users[uname]["credits"] = users[uname].get("credits", 0) + int(rec.get("credits", 0))
+            save_users(users)
+            new_balance = users[uname]["credits"]
+            rec["status"] = "approved"
+        else:
+            rec["status"] = "rejected"
+        rec["decided_at"] = time.time()
+        rec["decided_by"] = s.get("role") or s.get("username") or "ADMIN"
+        save_payments(payments)
+    if action == "approve":
+        bot_state.log(f"[BKASH] Approved {rec.get('trxid')}: +{rec.get('credits')} credits to {rec.get('username')}", "success")
+    else:
+        bot_state.log(f"[BKASH] Rejected {rec.get('trxid')} from {rec.get('username')}", "warning")
+    return aiohttp.web.json_response({"ok": True, "request": _public_payment(rec), "new_balance": new_balance})
+
+
 async def api_admin_notices(request):
     s = _current_user(request)
     if not s or not s.get("is_admin"):
@@ -4783,6 +5035,8 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_post("/api/auth/logout", api_logout)
     app.router.add_get("/api/auth/me", api_me)
     app.router.add_post("/api/user/redeem", api_redeem)
+    app.router.add_get("/api/buy/info", api_buy_info)
+    app.router.add_post("/api/buy/request", api_buy_request)
     app.router.add_post("/api/user/start_guild", api_start_guild)
     app.router.add_post("/api/user/change_password", api_change_password)
     app.router.add_get("/api/user/squad_info", api_squad_info)
@@ -4800,6 +5054,9 @@ def create_web_app() -> aiohttp.web.Application:
     app.router.add_get("/api/admin/users", api_admin_users)
     app.router.add_post("/api/admin/user/action", api_admin_user_action)
     app.router.add_post("/api/admin/credits/add", api_admin_add_credits)
+    app.router.add_get("/api/admin/payments", api_admin_payments)
+    app.router.add_post("/api/admin/payments/settings", api_admin_payment_settings)
+    app.router.add_post("/api/admin/payments/action", api_admin_payment_action)
     app.router.add_get("/api/admin/notices", api_admin_notices)
     app.router.add_post("/api/admin/notice/create", api_admin_notice_create)
     app.router.add_post("/api/admin/notice/dismiss", api_admin_notice_dismiss)

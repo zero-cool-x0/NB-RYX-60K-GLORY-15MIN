@@ -87,24 +87,55 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_HOST = "0.0.0.0"
 WEB_PORT = int(os.environ.get("PORT", 20000))
 
-ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "accounts.json")
-DATA_ACCOUNTS_FILE = os.path.join(CURRENT_DIR, "data", "accounts.json")
-TOKEN_CACHE_FILE = os.path.join(CURRENT_DIR, "token_cache.json")
-DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
-GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
-CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
-USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
-COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
-PAYMENTS_FILE = os.path.join(CURRENT_DIR, "payments.json")
-NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
-SETTINGS_FILE = os.path.join(CURRENT_DIR, "settings.json")
-TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
+# Runtime data lives in DATA_DIR. On Railway, mount a Volume (e.g. /data) and set
+# DATA_DIR=/data so users/payments/settings survive redeploys. Without a volume
+# the app dir is ephemeral and JSON data resets on every deploy.
+DATA_DIR = os.environ.get("DATA_DIR", "").strip() or CURRENT_DIR
+
+ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
+DATA_ACCOUNTS_FILE = os.path.join(DATA_DIR, "data", "accounts.json")
+TOKEN_CACHE_FILE = os.path.join(DATA_DIR, "token_cache.json")
+DEVICES_FILE = os.path.join(DATA_DIR, "devices.json")
+GLORY_FILE = os.path.join(DATA_DIR, "glory.json")
+CLAN_HISTORY_FILE = os.path.join(DATA_DIR, "clan_history.json")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+COUPONS_FILE = os.path.join(DATA_DIR, "coupons.json")
+PAYMENTS_FILE = os.path.join(DATA_DIR, "payments.json")
+NOTICES_FILE = os.path.join(DATA_DIR, "notices.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+TEAMS_DIR = os.path.join(DATA_DIR, "teams")
 TEMPLATES_DIR = os.path.join(CURRENT_DIR, "templates")
 ASSETS_DIR = os.path.join(CURRENT_DIR, "assets")
 
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(os.path.join(DATA_DIR, "data"), exist_ok=True)
 os.makedirs(TEAMS_DIR, exist_ok=True)
 os.makedirs(TEMPLATES_DIR, exist_ok=True)
 os.makedirs(ASSETS_DIR, exist_ok=True)
+
+# One-time migration: if DATA_DIR points at a fresh volume, carry over any data
+# files that still exist next to the code so nothing is lost on first boot.
+if os.path.abspath(DATA_DIR) != os.path.abspath(CURRENT_DIR):
+    try:
+        import shutil as _shutil
+        for _name in ("accounts.json", "token_cache.json", "devices.json", "glory.json",
+                      "clan_history.json", "users.json", "coupons.json", "payments.json",
+                      "notices.json", "settings.json"):
+            _src = os.path.join(CURRENT_DIR, _name)
+            _dst = os.path.join(DATA_DIR, _name)
+            if os.path.exists(_src) and not os.path.exists(_dst):
+                _shutil.copy2(_src, _dst)
+        _src_data = os.path.join(CURRENT_DIR, "data", "accounts.json")
+        if os.path.exists(_src_data) and not os.path.exists(DATA_ACCOUNTS_FILE):
+            _shutil.copy2(_src_data, DATA_ACCOUNTS_FILE)
+        _src_teams = os.path.join(CURRENT_DIR, "teams")
+        if os.path.isdir(_src_teams):
+            for _fn in os.listdir(_src_teams):
+                _dst_t = os.path.join(TEAMS_DIR, _fn)
+                if not os.path.exists(_dst_t):
+                    _shutil.copy2(os.path.join(_src_teams, _fn), _dst_t)
+    except Exception:
+        pass
 
 TOKEN_CACHE_TTL = 21600
 # Admin / Owner passwords come from environment variables (Railway: service > Variables).
@@ -174,7 +205,7 @@ def _normalize_server_url(url: Optional[str], region: str = "BD") -> str:
     return u or _default_client_url(reg)
 
 
-_sessions: Dict[str, dict] = {}
+# Sessions are stateless signed tokens (see _make_session_token); no server-side store.
 _team_states: Dict[str, dict] = {}
 _global_match_counter: Dict[str, int] = {}
 _global_match_lock = asyncio.Lock()
@@ -763,18 +794,93 @@ def _hash_password(pw: str) -> str:
     return hashlib.sha256(pw.encode()).hexdigest()
 
 
-def _make_session_token() -> str:
-    return secrets.token_urlsafe(32)
+# Stateless signed session tokens: login survives server restarts/redeploys
+# (the old in-memory session dict was wiped on every Railway deploy, which made
+# the admin panel show "Unauthorized" until the next manual login).
+_SESSION_TTL = 86400 * 7
+
+
+def _session_secret() -> bytes:
+    env = os.environ.get("SESSION_SECRET", "").strip()
+    if env:
+        return env.encode()
+    if OWNER_PASSWORD or ADMIN_PASSWORD:
+        return hashlib.sha256(f"glorix-session:{OWNER_PASSWORD}:{ADMIN_PASSWORD}".encode()).digest()
+    path = os.path.join(DATA_DIR, ".session_secret")
+    try:
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                data = f.read().strip()
+            if data:
+                return data
+        sec = secrets.token_bytes(32)
+        with open(path, "wb") as f:
+            f.write(sec)
+        return sec
+    except Exception:
+        return b"glorix-dev-secret"
+
+
+def _make_session_token(sess: dict) -> str:
+    payload = dict(sess)
+    payload.setdefault("created", time.time())
+    payload["exp"] = time.time() + _SESSION_TTL
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    b64 = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    sig = hmac.new(_session_secret(), b64.encode(), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+_REVOKED_FILE = os.path.join(DATA_DIR, "revoked_sessions.json")
+
+
+def _revoked_hashes() -> set:
+    try:
+        with open(_REVOKED_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        now = time.time()
+        return {h for h, exp in (d.items() if isinstance(d, dict) else []) if float(exp or 0) > now}
+    except Exception:
+        return set()
+
+
+def _revoke_token(token: str):
+    try:
+        h = hashlib.sha256(token.encode()).hexdigest()
+        try:
+            with open(_REVOKED_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                d = {}
+        except Exception:
+            d = {}
+        now = time.time()
+        d = {k: v for k, v in d.items() if float(v or 0) > now}
+        d[h] = now + _SESSION_TTL
+        tmp = _REVOKED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, _REVOKED_FILE)
+    except Exception:
+        pass
 
 
 def _current_user(request):
     token = request.cookies.get("session")
-    if not token or token not in _sessions:
+    if not token or "." not in token:
         return None
-    sess = _sessions[token]
-    created = float(sess.get("created") or 0)
-    if created and (time.time() - created) > 86400 * 7:
-        _sessions.pop(token, None)
+    if hashlib.sha256(token.encode()).hexdigest() in _revoked_hashes():
+        return None
+    b64, sig = token.rsplit(".", 1)
+    expect = hmac.new(_session_secret(), b64.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expect):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4))
+        sess = json.loads(raw.decode())
+    except Exception:
+        return None
+    if float(sess.get("exp") or 0) < time.time():
         return None
     return sess
 
@@ -3412,17 +3518,16 @@ async def api_login(request):
     user_rec = users.get(u)
     if not user_rec or user_rec.get("password") != _hash_password(p):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid credentials"})
-    tok = _make_session_token()
-    _sessions[tok] = {"username": u, "is_admin": user_rec.get("is_admin", False), "created": time.time()}
+    tok = _make_session_token({"username": u, "is_admin": user_rec.get("is_admin", False)})
     resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False)})
-    resp.set_cookie("session", tok, max_age=86400 * 7, httponly=True)
+    resp.set_cookie("session", tok, max_age=_SESSION_TTL, httponly=True, samesite="Lax")
     return resp
 
 
 async def api_logout(request):
     tok = request.cookies.get("session")
-    if tok and tok in _sessions:
-        del _sessions[tok]
+    if tok:
+        _revoke_token(tok)
     resp = aiohttp.web.json_response({"ok": True})
     resp.del_cookie("session")
     return resp
@@ -4351,16 +4456,14 @@ async def api_admin_login(request):
             is_owner = False
         else:
             return aiohttp.web.json_response({"ok": False, "error": "Incorrect admin / owner password"})
-        token = _make_session_token()
-        _sessions[token] = {
+        token = _make_session_token({
             "username": uname,
             "is_admin": True,
             "is_owner": is_owner,
             "role": role,
-            "created": time.time(),
-        }
+        })
         resp = aiohttp.web.json_response({"ok": True, "role": role, "is_owner": is_owner})
-        resp.set_cookie("session", token, max_age=86400, httponly=True, samesite="Lax")
+        resp.set_cookie("session", token, max_age=_SESSION_TTL, httponly=True, samesite="Lax")
         return resp
     except Exception as e:
         return aiohttp.web.json_response({"ok": False, "error": str(e)})
@@ -4977,10 +5080,6 @@ async def _housekeeping_loop():
         try:
             await asyncio.sleep(120)
             now = time.time()
-            for tok in list(_sessions.keys()):
-                cr = float((_sessions.get(tok) or {}).get("created") or 0)
-                if cr and (now - cr) > 86400 * 7:
-                    _sessions.pop(tok, None)
             for host in list(_APP_DNS_CACHE.keys()):
                 if now >= _APP_DNS_CACHE[host][1]:
                     _APP_DNS_CACHE.pop(host, None)
@@ -5078,6 +5177,7 @@ async def main():
     print_colored("========================================================", Colors.MAGENTA)
 
     apply_engine_settings_from_disk()
+    print_info(f"Data Dir -> {DATA_DIR}" + (" (persistent volume)" if os.path.abspath(DATA_DIR) != os.path.abspath(CURRENT_DIR) else " (app dir - ephemeral on Railway without a volume)"))
     print_info(
         f"Engine Config -> MaxConc={br_engine.MAX_CONCURRENT_MATCHES} | "
         f"Idle={br_engine.MATCH_IDLE_TIMEOUT}s | Search={br_engine.MATCH_SEARCH_TIMEOUT}s"

@@ -12,5 +12,6 @@ coupons.json
 payments.json
 notices.json
 settings.json
+.session_secret
 data/
 teams/

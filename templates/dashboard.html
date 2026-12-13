@@ -81,6 +81,28 @@ body{
 .bb-sub{display:flex;align-items:center;gap:12px;font-size:10px;color:#b9ad8c;margin-top:3px}
 .bb-sub b{color:#d6c47c;font-weight:800}
 .bb-arrow{color:#888;font-size:12px}
+.buy-pkg{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px;border:1px solid rgba(226,192,109,.35);border-radius:14px;background:linear-gradient(120deg,rgba(226,192,109,.14),rgba(226,192,109,.04));margin-bottom:12px}
+.buy-pkg .bp-amt{font-size:22px;font-weight:900;color:#f3d98b}
+.buy-pkg .bp-cr{font-size:12px;font-weight:800;color:#fffbf4;text-align:right}
+.buy-pkg .bp-cr span{display:block;font-size:10px;color:#b9ad8c;font-weight:700;margin-top:2px}
+.buy-number{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border:1px dashed rgba(255,251,244,.3);border-radius:12px;background:rgba(10,11,9,.5);margin-bottom:12px}
+.buy-number .bn-num{font-size:19px;font-weight:900;letter-spacing:1px;color:#fffbf4;font-variant-numeric:tabular-nums}
+.buy-number .bn-type{font-size:9.5px;font-weight:800;color:#0d0e0b;background:#e2136e;padding:3px 8px;border-radius:99px;letter-spacing:.5px}
+.buy-copy{height:36px;padding:0 14px;border-radius:9px;border:1px solid rgba(226,192,109,.5);background:rgba(226,192,109,.12);color:#f3d98b;font-size:11.5px;font-weight:800;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.buy-steps{margin:0 0 14px;padding:0;list-style:none;display:flex;flex-direction:column;gap:7px}
+.buy-steps li{display:flex;gap:9px;font-size:12px;color:#d8d4c8;line-height:1.45}
+.buy-steps li b{color:#f3d98b;flex-shrink:0}
+.buy-off{padding:13px;border-radius:12px;border:1px solid rgba(255,251,244,.16);background:rgba(10,11,9,.5);font-size:12.5px;color:#d8d4c8;line-height:1.5;margin-bottom:12px}
+.pay-list{margin-top:14px;display:flex;flex-direction:column;gap:8px}
+.pay-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid rgba(255,251,244,.12);border-radius:11px;background:rgba(10,11,9,.45)}
+.pay-row .pr-main{font-size:12px;color:#fffbf4;font-weight:750}
+.pay-row .pr-sub{font-size:10.5px;color:#a8a496;margin-top:2px;font-variant-numeric:tabular-nums}
+.pay-chip{font-size:9.5px;font-weight:850;letter-spacing:.6px;padding:4px 9px;border-radius:99px;flex-shrink:0}
+.pay-chip.pending{background:rgba(243,217,139,.16);color:#f3d98b;border:1px solid rgba(243,217,139,.4)}
+.pay-chip.approved{background:rgba(74,222,128,.14);color:#4ade80;border:1px solid rgba(74,222,128,.4)}
+.pay-chip.rejected{background:rgba(248,113,113,.13);color:#f87171;border:1px solid rgba(248,113,113,.4)}
+.buy-support{margin-top:12px;font-size:11.5px;color:#b9ad8c;text-align:center}
+.buy-support a{color:#f3d98b;font-weight:800;text-decoration:none}
 
 .card{border-radius:20px;padding:20px;margin-bottom:15px;transition:border-color .22s}
 .card:hover{border-color:rgba(216,207,188,.25)}
@@ -486,7 +508,7 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
                 <div class="bb-ic"><i class="fa-solid fa-cart-shopping"></i></div>
                 <div>
                     <div class="bb-title">Buy Credits</div>
-                    <div class="bb-sub"><span><b>Basic</b> $1.00</span><span><b>Premium</b> $20.00</span></div>
+                    <div class="bb-sub" id="bb-sub"><span><b>bKash</b> 50 BDT = 4 credits</span></div>
                 </div>
             </div>
             <i class="fa-solid fa-chevron-down bb-arrow"></i>
@@ -651,6 +673,16 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
         <div class="modal-head"><h3><i class="fa-solid fa-circle-info"></i>Guild Details</h3>
             <button class="modal-close" onclick="closeDetailsModal()"><i class="fa-solid fa-xmark"></i></button></div>
         <div id="details-body"></div>
+    </div>
+</div>
+
+<div class="modal-bg" id="buy-modal" style="display:none">
+    <div class="modal">
+        <div class="modal-head"><h3><i class="fa-solid fa-cart-shopping"></i>Buy Credits — bKash</h3>
+            <button class="modal-close" onclick="closeBuyModal()"><i class="fa-solid fa-xmark"></i></button></div>
+        <div id="buy-body">
+            <div class="buy-off">Loading payment info…</div>
+        </div>
     </div>
 </div>
 
@@ -1780,8 +1812,107 @@ document.addEventListener("click", e => {
     if(!e.target.closest("#avatar-menu") && !e.target.closest("#tb-avatar")) m.classList.remove("active");
 });
 
-function openBuyCredits(){ window.open("https://t.me/JIHADABIR", "_blank"); }
-function contactTelegram(){ window.open("https://t.me/JIHADABIR", "_blank"); closeNotice(); }
+let _buyInfo = null;
+let _supportLink = "";
+async function loadBuyBanner(){
+    try{
+        const r = await fetch("/api/buy/info"); const d = await r.json();
+        if(!d.ok) return;
+        _buyInfo = d; _supportLink = d.support_link || "";
+        const sub = document.getElementById("bb-sub");
+        if(sub) sub.innerHTML = d.enabled
+            ? `<span><b>bKash</b> ${d.price} BDT = ${d.credits} credits</span>`
+            : `<span><b>bKash</b> payment</span>`;
+    }catch(e){}
+}
+function payChip(st){
+    const s = String(st || "pending").toLowerCase();
+    return `<span class="pay-chip ${esc(s)}">${esc(s.toUpperCase())}</span>`;
+}
+function fmtPayDate(ts){
+    if(!ts) return "";
+    const d = new Date(ts * 1000);
+    return d.toLocaleDateString("en-GB", {day:"2-digit", month:"short"}) + " " + d.toLocaleTimeString("en-GB", {hour:"2-digit", minute:"2-digit"});
+}
+function renderBuyBody(d){
+    const box = document.getElementById("buy-body");
+    if(!d || !d.ok){ box.innerHTML = `<div class="buy-off">Payment info load hoy nai. Page refresh kore abar try koro.</div>`; return; }
+    const reqs = (d.my_requests || []).map(p => `
+        <div class="pay-row">
+            <div><div class="pr-main">${esc(p.amount)} BDT → ${esc(p.credits)} credits</div>
+            <div class="pr-sub">TrxID ${esc(p.trxid)} • ${esc(fmtPayDate(p.created))}</div></div>
+            ${payChip(p.status)}
+        </div>`).join("");
+    const reqBlock = reqs ? `<div class="pay-list"><div style="font-size:11px;font-weight:850;letter-spacing:.7px;color:#b9ad8c">MY PAYMENT REQUESTS</div>${reqs}</div>` : "";
+    const support = d.support_link ? `<div class="buy-support">Payment niye problem hole <a href="${escAttr(d.support_link)}" target="_blank" rel="noopener">support e message dau</a></div>` : "";
+    if(!d.enabled){
+        box.innerHTML = `<div class="buy-off"><b>Buy option ekhono chalu hoy nai.</b><br>Admin bKash number set korlei ekhan theke credits kena jabe. Ektu pore abar check koro.</div>${reqBlock}${support}`;
+        return;
+    }
+    box.innerHTML = `
+        <div class="buy-pkg"><div><div class="bp-amt">${esc(d.price)} BDT</div><div style="font-size:10.5px;color:#b9ad8c;font-weight:700">bKash Send Money</div></div>
+        <div class="bp-cr">${esc(d.credits)} credits<span>1 credit = 1 bot</span></div></div>
+        <div class="buy-number"><div><div class="bn-num" id="buy-number">${esc(d.number)}</div><div style="margin-top:5px"><span class="bn-type">bKash ${esc(d.type)}</span></div></div>
+        <button class="buy-copy" type="button" onclick="copyBkashNumber()"><i class="fa-solid fa-copy"></i>Copy</button></div>
+        <ol class="buy-steps">
+            <li><b>1.</b><span>bKash app theke uporer number e <b style="color:#f3d98b">${esc(d.price)} BDT</b> Send Money koro.</span></li>
+            <li><b>2.</b><span>Payment shesh hole TrxID ta copy koro (SMS/app history te paba).</span></li>
+            <li><b>3.</b><span>Niche tomar sender number ar TrxID diye submit koro. Admin approve korlei credits add hoye jabe.</span></li>
+        </ol>
+        <div class="field" style="margin-bottom:10px"><label>Tomar bKash Number (sender)</label><input id="buy-sender" type="tel" inputmode="numeric" placeholder="01XXXXXXXXX" maxlength="14"></div>
+        <div class="field" style="margin-bottom:12px"><label>TrxID</label><input id="buy-trxid" type="text" placeholder="e.g. 9HX7K2M4PQ" maxlength="12" style="text-transform:uppercase"></div>
+        <button class="launch-btn" id="buy-submit" type="button" onclick="submitBuyRequest()"><i class="fa-solid fa-paper-plane"></i> Payment Submit Koro</button>
+        <div id="buy-msg" class="msg"></div>
+        ${reqBlock}${support}`;
+}
+async function openBuyCredits(){
+    const m = document.getElementById("buy-modal");
+    m.style.display = "flex"; m.classList.add("active");
+    document.getElementById("buy-body").innerHTML = `<div class="buy-off">Loading payment info…</div>`;
+    try{
+        const r = await fetch("/api/buy/info"); const d = await r.json();
+        if(d.ok){ _buyInfo = d; _supportLink = d.support_link || ""; }
+        renderBuyBody(d);
+    }catch(e){ renderBuyBody(null); }
+}
+function closeBuyModal(){
+    const m = document.getElementById("buy-modal");
+    m.classList.remove("active"); m.style.display = "none";
+}
+async function copyBkashNumber(){
+    const num = (_buyInfo && _buyInfo.number) || document.getElementById("buy-number")?.innerText || "";
+    if(!num) return;
+    try{ await navigator.clipboard.writeText(num); toast("bKash number copied", "success"); }
+    catch(e){ toast(num, "info"); }
+}
+async function submitBuyRequest(){
+    const sender = document.getElementById("buy-sender").value.trim();
+    const trxid = document.getElementById("buy-trxid").value.trim().toUpperCase();
+    const msg = document.getElementById("buy-msg");
+    const btn = document.getElementById("buy-submit");
+    msg.className = "msg"; msg.style.display = "none";
+    if(!sender || !trxid){ msg.className = "msg err"; msg.innerText = "Sender number ar TrxID duitai dau."; msg.style.display = "block"; return; }
+    btn.disabled = true;
+    try{
+        const r = await fetch("/api/buy/request", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({sender_number: sender, trxid})});
+        const d = await r.json();
+        if(d.ok){
+            toast("Payment request pathano hoyeche", "success");
+            const r2 = await fetch("/api/buy/info"); const d2 = await r2.json();
+            if(d2.ok){ _buyInfo = d2; renderBuyBody(d2); }
+            const m2 = document.getElementById("buy-msg");
+            if(m2){ m2.className = "msg ok"; m2.innerText = "✅ " + (d.message || "Request submitted. Admin approve korlei credits add hobe."); m2.style.display = "block"; }
+        }else{
+            msg.className = "msg err"; msg.innerText = d.error || "Submit hoy nai. Abar try koro."; msg.style.display = "block";
+        }
+    }catch(e){ msg.className = "msg err"; msg.innerText = "Network error. Abar try koro."; msg.style.display = "block"; }
+    btn.disabled = false;
+}
+function contactTelegram(){
+    closeNotice();
+    if(_supportLink){ window.open(_supportLink, "_blank"); return; }
+    openBuyCredits();
+}
 function closeNotice(){
     const t = document.getElementById("notice-title").innerText;
     dismissedNotices.add(t);
@@ -1837,7 +1968,7 @@ setInterval(()=>{
 setInterval(()=>{ if(document.visibilityState === "visible") loadMe(); }, 25000);
 document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState === "visible") loadBots(); });
 
-loadMe().then(()=>{ loadBots(); checkNotices(); });
+loadMe().then(()=>{ loadBots(); checkNotices(); loadBuyBanner(); });
 </script>
 </body>
 </html>

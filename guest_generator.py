@@ -20,6 +20,7 @@ import time
 import os
 import uuid
 import threading
+import unicodedata
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional, List, Any, Tuple
@@ -110,7 +111,7 @@ class Config:
 
     BRAND = "GLORIX"
     PASSWORD_PREFIX = "ABIR"
-    NICK_PREFIX = "ᴀʙɪʀ"
+    NICK_PREFIX = os.environ.get("BOT_NAME_PREFIX", "ŃBRYX") or "ŃBRYX"
 
 
 REGIONAL_IPS = {
@@ -670,10 +671,10 @@ SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
 
 def normalize_name_prefix(prefix: Optional[str]) -> str:
     cleaned = str(prefix or "").replace(" ", "").strip()[:6]
-    return cleaned if cleaned else "ᴀʙɪʀ"
+    return cleaned if cleaned else "ŃBRYX"
 
 
-def generate_random_name(prefix: str = "ᴀʙɪʀ") -> str:
+def generate_random_name(prefix: str = "ŃBRYX") -> str:
     base = normalize_name_prefix(prefix)
     suffix = "".join(random.choices(SUPERSCRIPT_DIGITS, k=5))
     return f"{base}{suffix}"
@@ -1420,7 +1421,7 @@ class AccountGenerator:
     def create_one(
         cls,
         region: str = "BD",
-        prefix: str = "ᴀʙɪʀ",
+        prefix: str = "ŃBRYX",
         session: Optional[requests.Session] = None,
         custom_password: Optional[str] = None,
         output_filename: Optional[str] = None,
@@ -1506,8 +1507,14 @@ class AccountGenerator:
 
                     nick = generate_random_name(clean_prefix)
                     mreg_ok = False
-                    for _nick_try in range(3):
-                        nick = generate_random_name(clean_prefix)
+                    # Fallback: if Garena rejects the styled prefix characters,
+                    # retry with a plain-ASCII version (e.g. ŃBRYX -> NBRYX).
+                    _ascii_prefix = "".join(
+                        c for c in unicodedata.normalize("NFKD", clean_prefix) if c.isascii() and c.isalnum()
+                    ) or "NBRYX"
+                    for _nick_try in range(4):
+                        _use_prefix = clean_prefix if _nick_try < 2 else _ascii_prefix
+                        nick = generate_random_name(_use_prefix)
                         if api.major_register(release_v, access_token, open_id, nick, game_version, login_url, lang):
                             mreg_ok = True
                             break
@@ -1744,7 +1751,7 @@ class AccountGenerator:
                     pass
 
     @classmethod
-    def generate_pool_one(cls, region: str = "BD", prefix: str = "ᴀʙɪʀ") -> Optional[Dict[str, Any]]:
+    def generate_pool_one(cls, region: str = "BD", prefix: str = "ŃBRYX") -> Optional[Dict[str, Any]]:
         """Generate a single guest account for the ready pool (no clan join).
 
         Returns the account dict, or None when rate-limited / on failure.
@@ -1775,7 +1782,7 @@ class AccountGenerator:
         cls,
         count: int = 4,
         region: str = "BD",
-        prefix: str = "ᴀʙɪʀ",
+        prefix: str = "ŃBRYX",
         active_mode: bool = True,
         callback=None,
         bio: Optional[str] = None,

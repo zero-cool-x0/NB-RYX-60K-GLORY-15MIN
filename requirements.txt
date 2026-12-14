@@ -7,3 +7,4 @@ protobuf-decoder>=0.2.0
 colorama>=0.4.6
 google-play-scraper>=1.2.4
 urllib3>=2.0.0
+psycopg2-binary>=2.9.9

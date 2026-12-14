@@ -63,6 +63,7 @@ from Crypto.Util.Padding import pad, unpad
 import httpx
 from protobuf_decoder.protobuf_decoder import Parser
 
+import storage
 import REIFF_pb2
 import REITeam_pb2
 import thunderFF_pb2
@@ -457,27 +458,15 @@ def load_settings() -> dict:
         "support_link": "",
     }
     with _DATA_LOCK:
-        if not os.path.exists(SETTINGS_FILE):
-            return dict(default)
-        try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                if isinstance(d, dict):
-                    default.update(d)
-        except Exception:
-            pass
+        d = storage.kv_get("settings")
+        if isinstance(d, dict):
+            default.update(d)
     return default
 
 
 def save_settings(settings: dict) -> None:
     with _DATA_LOCK:
-        try:
-            tmp = SETTINGS_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(settings, f, indent=2)
-            os.replace(tmp, SETTINGS_FILE)
-        except Exception:
-            pass
+        storage.kv_set("settings", settings)
 
 
 # ==================== BKASH BUY / PAYMENTS ====================
@@ -514,22 +503,13 @@ def get_buy_settings() -> dict:
 
 def load_payments() -> list:
     with _DATA_LOCK:
-        if not os.path.exists(PAYMENTS_FILE):
-            return []
-        try:
-            with open(PAYMENTS_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-                return d if isinstance(d, list) else []
-        except Exception:
-            return []
+        d = storage.kv_get("payments")
+        return d if isinstance(d, list) else []
 
 
 def save_payments(payments: list):
     with _DATA_LOCK:
-        tmp = PAYMENTS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payments, f, indent=2)
-        os.replace(tmp, PAYMENTS_FILE)
+        storage.kv_set("payments", payments)
 
 
 def _public_payment(p: dict) -> dict:
@@ -591,12 +571,11 @@ def _load_glory() -> int:
     if _glory_memo is not None:
         return _glory_memo
     with _DATA_LOCK:
-        if os.path.exists(GLORY_FILE):
+        data = storage.kv_get("glory")
+        if isinstance(data, dict):
             try:
-                with open(GLORY_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    _glory_memo = int(data.get("glory", 0))
-                    return _glory_memo
+                _glory_memo = int(data.get("glory", 0))
+                return _glory_memo
             except Exception:
                 pass
     return 0
@@ -606,13 +585,7 @@ def _save_glory(n: int) -> None:
     global _glory_memo
     _glory_memo = int(n)
     with _DATA_LOCK:
-        try:
-            tmp = GLORY_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"glory": n, "updated_at": datetime.now().isoformat()}, f, separators=(",", ":"))
-            os.replace(tmp, GLORY_FILE)
-        except Exception:
-            pass
+        storage.kv_set("glory", {"glory": n, "updated_at": datetime.now().isoformat()})
 
 
 async def add_glory(n: int = 1) -> int:
@@ -651,32 +624,25 @@ async def _get_total_match_count() -> int:
 # ==================== USERS, CREDITS & COUPONS (THREAD-SAFE) ====================
 def load_users() -> dict:
     with _DATA_LOCK:
-        if not os.path.exists(USERS_FILE):
+        data = storage.kv_get("users")
+        if data is None:
             save_users({})
             return {}
-        try:
-            with open(USERS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if not isinstance(data, dict):
-                    return {}
-                cleaned = False
-                for k in list(data.keys()):
-                    if k in ("admin", "owner") and data[k].get("is_admin"):
-                        del data[k]
-                        cleaned = True
-                if cleaned:
-                    save_users(data)
-                return data
-        except Exception:
+        if not isinstance(data, dict):
             return {}
+        cleaned = False
+        for k in list(data.keys()):
+            if k in ("admin", "owner") and isinstance(data[k], dict) and data[k].get("is_admin"):
+                del data[k]
+                cleaned = True
+        if cleaned:
+            save_users(data)
+        return data
 
 
 def save_users(users: dict):
     with _DATA_LOCK:
-        tmp = USERS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(users, f, indent=2)
-        os.replace(tmp, USERS_FILE)
+        storage.kv_set("users", users)
 
 
 def _get_pending_credits(username: str) -> int:
@@ -742,58 +708,36 @@ def _release_user_credits(username: Optional[str], reserved_amount: int) -> None
 
 def load_coupons() -> dict:
     with _DATA_LOCK:
-        if not os.path.exists(COUPONS_FILE):
+        data = storage.kv_get("coupons")
+        if data is None:
             default_coupons = {
                 "GLORIX-PRO-GLORY": {"credits": 500, "created": time.time(), "used_by": None},
                 "GLORIX-WELCOME": {"credits": 50, "created": time.time(), "used_by": None},
             }
             save_coupons(default_coupons)
             return default_coupons
-        try:
-            with open(COUPONS_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
+        return data if isinstance(data, dict) else {}
 
 
 def save_coupons(coupons: dict):
     with _DATA_LOCK:
-        tmp = COUPONS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(coupons, f, indent=2)
-        os.replace(tmp, COUPONS_FILE)
+        storage.kv_set("coupons", coupons)
 
 
 def load_notices() -> list:
     with _DATA_LOCK:
-        if not os.path.exists(NOTICES_FILE):
-            return []
-        try:
-            with open(NOTICES_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
+        d = storage.kv_get("notices")
+        return d if isinstance(d, list) else []
 
 
 def save_notices(notices: list):
     with _DATA_LOCK:
-        tmp = NOTICES_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(notices, f, indent=2)
-        os.replace(tmp, NOTICES_FILE)
+        storage.kv_set("notices", notices)
 
 
 def load_accounts() -> list:
-    for p in (DATA_ACCOUNTS_FILE, ACCOUNTS_FILE):
-        if os.path.exists(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                    if isinstance(d, list):
-                        return d
-            except Exception:
-                pass
-    return []
+    d = storage.kv_get("accounts")
+    return d if isinstance(d, list) else []
 
 
 def _hash_password(pw: str) -> str:
@@ -812,16 +756,15 @@ def _session_secret() -> bytes:
         return env.encode()
     if OWNER_PASSWORD or ADMIN_PASSWORD:
         return hashlib.sha256(f"glorix-session:{OWNER_PASSWORD}:{ADMIN_PASSWORD}".encode()).digest()
-    path = os.path.join(DATA_DIR, ".session_secret")
     try:
-        if os.path.exists(path):
-            with open(path, "rb") as f:
-                data = f.read().strip()
-            if data:
-                return data
+        txt = storage.kv_get_text("session_secret", "").strip()
+        if txt:
+            try:
+                return bytes.fromhex(txt)
+            except Exception:
+                return txt.encode()
         sec = secrets.token_bytes(32)
-        with open(path, "wb") as f:
-            f.write(sec)
+        storage.kv_set_text("session_secret", sec.hex())
         return sec
     except Exception:
         return b"glorix-dev-secret"
@@ -842,8 +785,7 @@ _REVOKED_FILE = os.path.join(DATA_DIR, "revoked_sessions.json")
 
 def _revoked_hashes() -> set:
     try:
-        with open(_REVOKED_FILE, "r", encoding="utf-8") as f:
-            d = json.load(f)
+        d = storage.kv_get("revoked_sessions") or {}
         now = time.time()
         return {h for h, exp in (d.items() if isinstance(d, dict) else []) if float(exp or 0) > now}
     except Exception:
@@ -853,20 +795,13 @@ def _revoked_hashes() -> set:
 def _revoke_token(token: str):
     try:
         h = hashlib.sha256(token.encode()).hexdigest()
-        try:
-            with open(_REVOKED_FILE, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            if not isinstance(d, dict):
-                d = {}
-        except Exception:
+        d = storage.kv_get("revoked_sessions")
+        if not isinstance(d, dict):
             d = {}
         now = time.time()
         d = {k: v for k, v in d.items() if float(v or 0) > now}
         d[h] = now + _SESSION_TTL
-        tmp = _REVOKED_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f)
-        os.replace(tmp, _REVOKED_FILE)
+        storage.kv_set("revoked_sessions", d)
     except Exception:
         pass
 
@@ -894,12 +829,11 @@ def _current_user(request):
 # ==================== TEAMS STORAGE & USER ISOLATION ====================
 def _next_unique_group_id(clan_id: str) -> str:
     base = str(clan_id).strip()
-    if not os.path.exists(os.path.join(TEAMS_DIR, f"group_{base}.json")) and not any(
-        f.startswith(f"group_{base}_") and f.endswith(".json") for f in os.listdir(TEAMS_DIR)
-    ):
+    existing = {k[5:] for k in storage.kv_keys("team:")}
+    if base not in existing and not any(g.startswith(f"{base}_") for g in existing):
         return base
-    idx = 2 if os.path.exists(os.path.join(TEAMS_DIR, f"group_{base}.json")) else 1
-    while os.path.exists(os.path.join(TEAMS_DIR, f"group_{base}_{idx}.json")):
+    idx = 2 if base in existing else 1
+    while f"{base}_{idx}" in existing:
         idx += 1
     return f"{base}_{idx}"
 
@@ -919,7 +853,6 @@ def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional
                    owner_username: Optional[str] = None) -> str:
     with _DATA_LOCK:
         gid = str(group_id).strip() if group_id else _next_unique_group_id(str(clan_id))
-        path = os.path.join(TEAMS_DIR, f"group_{gid}.json")
         data = {
             "clan_id": str(clan_id),
             "region": str(region).upper(),
@@ -928,22 +861,17 @@ def save_team_file(clan_id: str, region: str, accounts: list, group_id: Optional
             "created_at": time.time(),
             "accounts": accounts,
         }
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, path)
+        storage.kv_set(f"team:{gid}", data)
         _invalidate_teams_memo()
         return gid
 
 
 def _update_team_clan_status(group_id: str, uid_str: str, joined: bool, msg: str = "") -> None:
     with _DATA_LOCK:
-        path = os.path.join(TEAMS_DIR, f"group_{group_id}.json")
-        if not os.path.exists(path):
-            return
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = storage.kv_get(f"team:{group_id}")
+            if not isinstance(data, dict):
+                return
             changed = False
             for a in data.get("accounts", []):
                 if str(a.get("uid")) == str(uid_str) or str(a.get("account_id")) == str(uid_str):
@@ -952,10 +880,7 @@ def _update_team_clan_status(group_id: str, uid_str: str, joined: bool, msg: str
                         a["clan_join_msg"] = str(msg)
                         changed = True
             if changed:
-                tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-                os.replace(tmp, path)
+                storage.kv_set(f"team:{group_id}", data)
                 _invalidate_teams_memo()
         except Exception:
             pass
@@ -967,21 +892,19 @@ def load_all_team_files() -> list:
     if _teams_memo is not None and (now - _teams_memo_time) < _TEAMS_MEMO_TTL:
         return [dict(t) for t in _teams_memo]
     teams = []
-    if not os.path.exists(TEAMS_DIR):
-        return teams
-    for f in os.listdir(TEAMS_DIR):
-        if f.startswith("group_") and f.endswith(".json"):
-            try:
-                with open(os.path.join(TEAMS_DIR, f), "r", encoding="utf-8") as fp:
-                    d = json.load(fp)
-                    accs = d.get("accounts", [])
-                    if accs:
-                        d["uids"] = [str(a.get("uid")) for a in accs if a.get("uid")]
-                        d["account_ids"] = [str(a.get("account_id")) for a in accs if a.get("account_id")]
-                        d["count"] = len(accs)
-                        teams.append(d)
-            except Exception:
-                pass
+    for key in storage.kv_keys("team:"):
+        try:
+            d = storage.kv_get(key)
+            if not isinstance(d, dict):
+                continue
+            accs = d.get("accounts", [])
+            if accs:
+                d["uids"] = [str(a.get("uid")) for a in accs if a.get("uid")]
+                d["account_ids"] = [str(a.get("account_id")) for a in accs if a.get("account_id")]
+                d["count"] = len(accs)
+                teams.append(d)
+        except Exception:
+            pass
     _teams_memo = teams
     _teams_memo_time = now
     return [dict(t) for t in teams]
@@ -1077,16 +1000,14 @@ def _load_token_cache() -> dict:
         now = time.time()
         if _token_cache_memo and (now - _token_cache_memo_time) < _TOKEN_CACHE_MEMO_TTL:
             return _token_cache_memo
-        if os.path.exists(TOKEN_CACHE_FILE):
+        stored = storage.kv_get("token_cache")
+        if isinstance(stored, dict) and stored:
             try:
-                with open(TOKEN_CACHE_FILE, "r", encoding="utf-8") as f:
-                    content = f.read().strip()
-                if content:
-                    parsed = _json_deserializer(json.loads(content))
-                    if isinstance(parsed, dict):
-                        _token_cache_memo = parsed
-                        _token_cache_memo_time = now
-                        return parsed
+                parsed = _json_deserializer(stored)
+                if isinstance(parsed, dict):
+                    _token_cache_memo = parsed
+                    _token_cache_memo_time = now
+                    return parsed
             except Exception:
                 pass
         return {}
@@ -1096,10 +1017,7 @@ def _save_token_cache(cache: dict) -> None:
     global _token_cache_memo, _token_cache_memo_time
     with _TOKEN_CACHE_LOCK:
         try:
-            tmp = TOKEN_CACHE_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cache, f, separators=(",", ":"), default=_json_serializer)
-            os.replace(tmp, TOKEN_CACHE_FILE)
+            storage.kv_set("token_cache", json.loads(json.dumps(cache, default=_json_serializer)))
             _token_cache_memo = cache
             _token_cache_memo_time = time.time()
         except Exception:
@@ -1156,15 +1074,8 @@ def cache_invalidate(uid: str) -> None:
 
 def _get_device_for_uid(uid: str) -> dict:
     with _DATA_LOCK:
-        devs = {}
-        if os.path.exists(DEVICES_FILE):
-            try:
-                with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                    if isinstance(d, dict):
-                        devs = d
-            except Exception:
-                devs = {}
+        d = storage.kv_get("devices")
+        devs = d if isinstance(d, dict) else {}
         k = str(uid)
         if k in devs and isinstance(devs[k], dict) and devs[k].get("unique_device_id"):
             if not devs[k].get("client_ip"):
@@ -1191,13 +1102,7 @@ def _get_device_for_uid(uid: str) -> dict:
         if len(devs) > 2500:
             keys_keep = list(devs.keys())[-2500:]
             devs = {kk: devs[kk] for kk in keys_keep}
-        try:
-            tmp = DEVICES_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(devs, f, indent=2)
-            os.replace(tmp, DEVICES_FILE)
-        except Exception:
-            pass
+        storage.kv_set("devices", devs)
         return nd
 
 
@@ -3878,30 +3783,26 @@ async def api_team_delete(request):
     if not group_id and not clan_id:
         return aiohttp.web.json_response({"ok": False, "error": "group_id or clan_id required"})
     users = load_users()
-    paths = []
-    if os.path.exists(TEAMS_DIR):
-        for fname in os.listdir(TEAMS_DIR):
-            if fname.startswith("group_") and fname.endswith(".json"):
-                fp = os.path.join(TEAMS_DIR, fname)
-                try:
-                    with open(fp, "r", encoding="utf-8") as f:
-                        d = json.load(f)
-                    if not _user_team_filter(d, s, users):
-                        continue
-                    tgid = str(d.get("group_id") or d.get("clan_id") or "")
-                    tcid = str(d.get("clan_id") or "")
-                    if group_id:
-                        if tgid == group_id or fname == f"group_{group_id}.json":
-                            paths.append(fp)
-                    elif clan_id and tcid == clan_id:
-                        paths.append(fp)
-                except Exception:
-                    pass
-    for path in paths:
-        if os.path.exists(path):
+    targets = []
+    for key in storage.kv_keys("team:"):
+        try:
+            d = storage.kv_get(key)
+            if not isinstance(d, dict):
+                continue
+            if not _user_team_filter(d, s, users):
+                continue
+            tgid = str(d.get("group_id") or d.get("clan_id") or "")
+            tcid = str(d.get("clan_id") or "")
+            if group_id:
+                if tgid == group_id or key == f"team:{group_id}":
+                    targets.append((key, d))
+            elif clan_id and tcid == clan_id:
+                targets.append((key, d))
+        except Exception:
+            pass
+    for key, d in targets:
+        if True:
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    d = json.load(f)
                 del_gid = str(d.get("group_id") or "")
                 if del_gid:
                     _team_states.pop(del_gid, None)
@@ -3926,11 +3827,11 @@ async def api_team_delete(request):
                                 pass
                             bot_state.account_workers.pop(k, None)
                         bot_state.accounts.pop(k, None)
-                os.remove(path)
+                storage.kv_delete(key)
                 _invalidate_teams_memo()
             except Exception:
                 pass
-    return aiohttp.web.json_response({"ok": True, "deleted": len(paths)})
+    return aiohttp.web.json_response({"ok": True, "deleted": len(targets)})
 
 
 def _restart_team_accounts(t: dict) -> int:
@@ -4149,16 +4050,11 @@ def _load_clan_history() -> dict:
         now = time.time()
         if _clan_history_memo is not None and (now - _clan_history_memo_time) < _CLAN_HISTORY_MEMO_TTL:
             return _clan_history_memo
-        if os.path.exists(CLAN_HISTORY_FILE):
-            try:
-                with open(CLAN_HISTORY_FILE, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                    if isinstance(d, dict):
-                        _clan_history_memo = d
-                        _clan_history_memo_time = now
-                        return d
-            except Exception:
-                pass
+        d = storage.kv_get("clan_history")
+        if isinstance(d, dict) and d:
+            _clan_history_memo = d
+            _clan_history_memo_time = now
+            return d
         return {}
 
 
@@ -4167,13 +4063,7 @@ def _save_clan_history(data: dict) -> None:
     with _CLAN_HIST_LOCK:
         _clan_history_memo = data
         _clan_history_memo_time = time.time()
-        try:
-            tmp = CLAN_HISTORY_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, separators=(",", ":"))
-            os.replace(tmp, CLAN_HISTORY_FILE)
-        except Exception:
-            pass
+        storage.kv_set("clan_history", data)
 
 
 def _jwt_is_fresh(tok: str, server_time: Any = None, cached_at: Any = None) -> Tuple[bool, str]:
@@ -5292,6 +5182,7 @@ async def main():
 
     apply_engine_settings_from_disk()
     print_info(f"Data Dir -> {DATA_DIR}" + (" (persistent volume)" if os.path.abspath(DATA_DIR) != os.path.abspath(CURRENT_DIR) else " (app dir - ephemeral on Railway without a volume)"))
+    print_info(f"Storage -> {storage.mode()}" + (" (data survives redeploys)" if storage.mode() == "postgres" else " (set DATABASE_URL via Railway PostgreSQL so data survives redeploys)"))
     print_info(
         f"Engine Config -> MaxConc={br_engine.MAX_CONCURRENT_MATCHES} | "
         f"Idle={br_engine.MATCH_IDLE_TIMEOUT}s | Search={br_engine.MATCH_SEARCH_TIMEOUT}s"

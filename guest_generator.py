@@ -21,6 +21,7 @@ import os
 import uuid
 import threading
 import unicodedata
+import storage
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Optional, List, Any, Tuple
@@ -279,12 +280,7 @@ def reload_proxies(extra_raw: str = "") -> List[str]:
     src = extra_raw or _RAW_PROXY_ENV
     if src:
         raw_items.extend(re.split(r"[\n,;]+", src))
-    if os.path.exists(PROXIES_FILE):
-        try:
-            with open(PROXIES_FILE, "r", encoding="utf-8") as f:
-                raw_items.extend(f.read().splitlines())
-        except Exception:
-            pass
+    raw_items.extend(storage.kv_get_text("proxies", "").splitlines())
     cleaned, seen = [], set()
     for item in raw_items:
         p = _normalize_proxy_line(item)
@@ -306,22 +302,16 @@ def save_proxies_text(raw_text: str) -> List[str]:
         if p:
             lines.append(p)
     with _FILE_LOCK:
-        tmp = PROXIES_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + ("\n" if lines else ""))
-        os.replace(tmp, PROXIES_FILE)
+        storage.kv_set_text("proxies", "\n".join(lines) + ("\n" if lines else ""))
     with _IP_LOCK:
         _PROXY_BAD_UNTIL.clear()
     return reload_proxies()
 
 
 def get_proxies_text() -> str:
-    if os.path.exists(PROXIES_FILE):
-        try:
-            with open(PROXIES_FILE, "r", encoding="utf-8") as f:
-                return f.read()
-        except Exception:
-            pass
+    txt = storage.kv_get_text("proxies", "")
+    if txt:
+        return txt
     return "\n".join(_PROXY_LIST_CACHE)
 
 
@@ -372,12 +362,8 @@ _POOL_LOCK = threading.Lock()
 
 
 def _pool_load() -> List[Dict[str, Any]]:
-    try:
-        with open(POOL_FILE, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        items = d if isinstance(d, list) else []
-    except Exception:
-        items = []
+    d = storage.kv_get("pool_accounts")
+    items = d if isinstance(d, list) else []
     now = time.time()
     fresh = []
     for a in items:
@@ -390,13 +376,7 @@ def _pool_load() -> List[Dict[str, Any]]:
 
 
 def _pool_save(items: List[Dict[str, Any]]) -> None:
-    try:
-        tmp = POOL_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(items, f)
-        os.replace(tmp, POOL_FILE)
-    except Exception:
-        pass
+    storage.kv_set("pool_accounts", items)
 
 
 def pool_status() -> Dict[str, Any]:
@@ -639,25 +619,15 @@ def _save_device_entries(uid_keys: List[str], device_id: str, client_ip: str, de
                     pass
     with _FILE_LOCK:
         try:
-            devs = {}
-            if os.path.exists(DEVICES_FILE):
-                try:
-                    with open(DEVICES_FILE, "r", encoding="utf-8") as f:
-                        d = json.load(f)
-                        if isinstance(d, dict):
-                            devs = d
-                except Exception:
-                    devs = {}
+            d = storage.kv_get("devices")
+            devs = d if isinstance(d, dict) else {}
             for k in uid_keys:
                 if k:
                     devs[str(k)] = dict(entry)
             if len(devs) > 2000:
                 keys_keep = list(devs.keys())[-2000:]
                 devs = {k: devs[k] for k in keys_keep}
-            tmp = DEVICES_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(devs, f, indent=2)
-            os.replace(tmp, DEVICES_FILE)
+            storage.kv_set("devices", devs)
         except Exception:
             pass
 
@@ -1387,30 +1357,16 @@ def _save_account_record(data: Dict[str, Any], output_filename: Optional[str] = 
             db.upsert_generated_account(data)
         except Exception:
             pass
-    filename = output_filename or Config.ACCOUNTS_FILE
     with _FILE_LOCK:
-        existing = []
-        if os.path.exists(filename):
-            try:
-                with open(filename, "r", encoding="utf-8") as f:
-                    content = json.load(f)
-                    if isinstance(content, list):
-                        existing = content
-            except Exception:
-                existing = []
+        content = storage.kv_get("accounts")
+        existing = content if isinstance(content, list) else []
         for acc in existing:
             if str(acc.get("uid")) == str(data.get("uid")):
                 return
         existing.append(data)
         if len(existing) > 2000:
             existing = existing[-2000:]
-        try:
-            tmp = filename + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(existing, f, indent=2)
-            os.replace(tmp, filename)
-        except Exception:
-            pass
+        storage.kv_set("accounts", existing)
 
 
 class AccountGenerator:

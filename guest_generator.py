@@ -352,7 +352,110 @@ def get_cooldown_status() -> Dict[str, Any]:
         "remaining": rem,
         "strikes": _DIRECT_STRIKES,
         "proxies": get_proxy_count(),
+        "pool": pool_status(),
     }
+
+
+# ==================== Ready-account pool ====================
+# Pre-generated guest accounts kept ready so squad launches do not have to hit
+# Garena's register endpoint at launch time (the source of 429 failures on a
+# single direct IP). A background refiller tops the pool up slowly during idle
+# time; launches draw from the pool first and only generate on demand for any
+# shortfall. Pool accounts are real guest accounts (also saved to accounts.json
+# by create_one) and bots re-login with uid+password at start, so a pooled
+# account stays usable even if its stored token ages.
+POOL_FILE = os.path.join(DATA_DIR, "pool_accounts.json")
+POOL_TARGET = max(0, min(200, int(os.environ.get("POOL_TARGET_ACCOUNTS", "40") or "40")))
+POOL_MAX_AGE_SEC = 7 * 86400
+_POOL_LOCK = threading.Lock()
+
+
+def _pool_load() -> List[Dict[str, Any]]:
+    try:
+        with open(POOL_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        items = d if isinstance(d, list) else []
+    except Exception:
+        items = []
+    now = time.time()
+    fresh = []
+    for a in items:
+        if not isinstance(a, dict) or not a.get("uid") or not a.get("password"):
+            continue
+        if now - float(a.get("pooled_at") or 0) > POOL_MAX_AGE_SEC:
+            continue
+        fresh.append(a)
+    return fresh
+
+
+def _pool_save(items: List[Dict[str, Any]]) -> None:
+    try:
+        tmp = POOL_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f)
+        os.replace(tmp, POOL_FILE)
+    except Exception:
+        pass
+
+
+def pool_status() -> Dict[str, Any]:
+    with _POOL_LOCK:
+        items = _pool_load()
+    by_region: Dict[str, int] = {}
+    for a in items:
+        r = str(a.get("region") or "BD").upper()
+        by_region[r] = by_region.get(r, 0) + 1
+    return {"total": len(items), "by_region": by_region, "target": POOL_TARGET}
+
+
+def pool_count(region: str) -> int:
+    r = str(region or "BD").upper()
+    with _POOL_LOCK:
+        return sum(1 for a in _pool_load() if str(a.get("region") or "BD").upper() == r)
+
+
+def pool_take(region: str, count: int) -> List[Dict[str, Any]]:
+    """Pop up to `count` ready accounts for `region` (oldest first)."""
+    r = str(region or "BD").upper()
+    want = max(0, int(count or 0))
+    if want == 0:
+        return []
+    with _POOL_LOCK:
+        items = _pool_load()
+        taken: List[Dict[str, Any]] = []
+        rest: List[Dict[str, Any]] = []
+        for a in items:
+            if len(taken) < want and str(a.get("region") or "BD").upper() == r:
+                taken.append(a)
+            else:
+                rest.append(a)
+        if taken:
+            _pool_save(rest)
+        return taken
+
+
+def pool_add(accounts: List[Dict[str, Any]], region: str) -> int:
+    """Add freshly generated accounts to the pool. Returns new pool size."""
+    r = str(region or "BD").upper()
+    with _POOL_LOCK:
+        items = _pool_load()
+        seen = {str(a.get("uid")) for a in items}
+        now = time.time()
+        for a in accounts or []:
+            if not isinstance(a, dict) or not a.get("uid") or not a.get("password"):
+                continue
+            uid_s = str(a.get("uid"))
+            if uid_s in seen:
+                continue
+            entry = dict(a)
+            entry["region"] = r
+            entry["pooled_at"] = now
+            entry.pop("clan_joined", None)
+            entry.pop("clan_join_msg", None)
+            items.append(entry)
+            seen.add(uid_s)
+        _pool_save(items)
+        return len(items)
 
 
 def _mark_proxy_bad(proxy_url: Optional[str], cooldown_sec: float = 90.0) -> None:
@@ -1639,6 +1742,33 @@ class AccountGenerator:
                     sess.close()
                 except Exception:
                     pass
+
+    @classmethod
+    def generate_pool_one(cls, region: str = "BD", prefix: str = "ᴀʙɪʀ") -> Optional[Dict[str, Any]]:
+        """Generate a single guest account for the ready pool (no clan join).
+
+        Returns the account dict, or None when rate-limited / on failure.
+        Direct-IP pacing and the 429 circuit breaker inside create_one apply.
+        """
+        if get_proxy_count() == 0 and get_cooldown_remaining() > 0:
+            return None
+        p_url = _pick_egress_proxy()
+        sess = _build_session(proxy_url=p_url)
+        errs: List[str] = []
+        try:
+            acc = cls.create_one(
+                region=region, prefix=normalize_name_prefix(prefix), session=sess,
+                active_mode=True, clan_id=None, error_out=errs, proxy_url=p_url,
+                owner_username="__pool__",
+            )
+            return acc or None
+        except Exception:
+            return None
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     @classmethod
     def generate_batch(

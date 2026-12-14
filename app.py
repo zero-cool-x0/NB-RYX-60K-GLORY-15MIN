@@ -73,12 +73,18 @@ from message_ids import MESSAGE_ID_TO_NAME
 from guest_generator import (
     AccountGenerator,
     Config as GenConfig,
+    POOL_TARGET,
     build_login_and_data_payloads,
     fetch_version_config,
     get_cooldown_info,
+    get_cooldown_remaining,
     get_cooldown_status,
     get_proxies_text,
     get_proxy_count,
+    pool_add,
+    pool_count,
+    pool_status,
+    pool_take,
     save_proxies_text,
 )
 
@@ -2815,27 +2821,91 @@ async def create_four_accounts(
         launch_meta["stage_text"] = f"Generating accounts · 0 of {count}"
         loop = asyncio.get_running_loop()
 
-        try:
-            accounts = await asyncio.wait_for(
-                loop.run_in_executor(
-                    None,
-                    lambda: AccountGenerator.generate_batch(
-                        count=count,
-                        region=region,
-                        prefix="ᴀʙɪʀ",
-                        active_mode=True,
-                        callback=_prog,
-                        clan_id=str(clan_id),
-                        owner_username=owner_clean
-                    )
-                ),
-                timeout=GENERATE_BATCH_TIMEOUT,
+        _POOL_REGIONS.add(str(region or "BD").upper())
+
+        def _gen_batch(n: int):
+            return AccountGenerator.generate_batch(
+                count=n,
+                region=region,
+                prefix="ᴀʙɪʀ",
+                active_mode=True,
+                callback=_prog,
+                clan_id=str(clan_id),
+                owner_username=owner_clean,
             )
-        except asyncio.TimeoutError:
-            accounts = []
-            launch_meta["error"] = "Guest generation timed out. No credits were deducted."
-            _prog(f"[ERR] {launch_meta['error']}")
-            return []
+
+        # Ready-pool first: pooled accounts launch instantly with no Garena
+        # register call, so a rate-limit cooldown cannot fail the launch.
+        accounts: List[Dict[str, Any]] = []
+        try:
+            pooled = pool_take(region, count)
+        except Exception:
+            pooled = []
+        if pooled:
+            accounts.extend(pooled)
+            launch_meta["done"] = len(accounts)
+            _prog(f"[POOL] {len(pooled)} ready account pool theke neya holo ({len(accounts)}/{count})")
+
+        # Generate any shortfall. On a Garena 429 cooldown, wait it out and
+        # retry instead of failing the launch (credits are only committed on
+        # success; the finally-block releases the reservation on failure).
+        gen_deadline = time.time() + 300
+        while len(accounts) < count:
+            need = count - len(accounts)
+            gen: List[Dict[str, Any]] = []
+            try:
+                gen = await asyncio.wait_for(
+                    loop.run_in_executor(None, _gen_batch, need),
+                    timeout=GENERATE_BATCH_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                gen = []
+                _prog("[WAIT] Guest generation slow — abar try korchi...")
+            except Exception:
+                gen = []
+            if gen:
+                accounts.extend(gen)
+                launch_meta["done"] = len(accounts)
+                if len(accounts) >= count:
+                    break
+            # Pool may have been topped up meanwhile.
+            try:
+                extra = pool_take(region, count - len(accounts))
+            except Exception:
+                extra = []
+            if extra:
+                accounts.extend(extra)
+                launch_meta["done"] = len(accounts)
+                _prog(f"[POOL] Aro {len(extra)} ready account pool theke neya holo ({len(accounts)}/{count})")
+                if len(accounts) >= count:
+                    break
+            if time.time() >= gen_deadline:
+                break
+            rem = get_cooldown_remaining() if get_proxy_count() == 0 else 0
+            wait_s = max(6, rem + 2) if rem > 0 else 8
+            wait_s = min(wait_s, max(1, int(gen_deadline - time.time())))
+            if rem > 0:
+                _prog(f"[WAIT] Garena rate-limit cooldown {rem}s — launch auto-resume hobe, wait koro...")
+            else:
+                _prog("[WAIT] Account ready hocche — ektu wait koro, launch auto-resume hobe...")
+            launch_meta["stage_text"] = f"Generating accounts · {len(accounts)} of {count} (waiting)"
+            slept = 0
+            while slept < wait_s and time.time() < gen_deadline:
+                step = min(5, wait_s - slept)
+                await asyncio.sleep(step)
+                slept += step
+                rem_now = get_cooldown_remaining() if get_proxy_count() == 0 else 0
+                if rem_now > 0:
+                    launch_meta["stage_text"] = f"Rate-limit cooldown {rem_now}s — auto-resume hobe"
+                try:
+                    extra = pool_take(region, count - len(accounts))
+                except Exception:
+                    extra = []
+                if extra:
+                    accounts.extend(extra)
+                    launch_meta["done"] = len(accounts)
+                    _prog(f"[POOL] Aro {len(extra)} ready account pool theke neya holo ({len(accounts)}/{count})")
+                    break
 
         if not accounts:
             err_msg = AccountGenerator.last_error or "Account generation failed"
@@ -3293,10 +3363,8 @@ async def api_create_team(request):
     if not s or not s.get("is_admin"):
         return aiohttp.web.json_response({"ok": False, "error": "Unauthorized"}, status=403)
     try:
-        if get_proxy_count() == 0:
-            rem, msg_cd = get_cooldown_info()
-            if rem > 0:
-                return aiohttp.web.json_response({"ok": False, "error": msg_cd, "cooldown": rem})
+        # No early cooldown rejection: the launch job draws from the ready
+        # pool and waits out any Garena cooldown instead of failing.
         body = await request.json()
         region = str(body.get("region", "BD")).upper()
         clan_id = str(body.get("clan_id", "")).strip() or "3101807266"
@@ -3597,11 +3665,8 @@ async def api_start_guild(request):
     if not guild_id or not guild_id.isdigit():
         return aiohttp.web.json_response({"ok": False, "error": "Valid numeric Guild / Clan ID is required"})
 
-    if get_proxy_count() == 0:
-        rem, msg_cd = get_cooldown_info()
-        if rem > 0:
-            return aiohttp.web.json_response({"ok": False, "error": msg_cd, "cooldown": rem})
-
+    # No early cooldown rejection: the launch job draws from the ready pool
+    # and waits out any Garena cooldown instead of failing.
     launch_id = secrets.token_hex(6)
     owner_clean = str(s["username"] or "").strip().lower()
 
@@ -5075,6 +5140,55 @@ async def _squad_watchdog_loop():
             await asyncio.sleep(30)
 
 
+# Regions the ready-account pool should keep stocked (BD by default; launches
+# add their region so the pool follows real demand).
+_POOL_REGIONS = {"BD"}
+
+
+async def _pool_refill_loop():
+    """Keep the ready-account pool topped up during idle time.
+
+    Generates one account at a time, slowly on direct IP (well under Garena's
+    register rate limit), and pauses while any launch is generating so live
+    launches always get the register slots first.
+    """
+    await asyncio.sleep(25)
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            if POOL_TARGET <= 0:
+                await asyncio.sleep(120)
+                continue
+            generating = any(
+                bool(m.get("active")) and int(m.get("step") or 0) <= 2
+                for m in list(bot_state.launches.values())
+            )
+            if generating:
+                await asyncio.sleep(8)
+                continue
+            regions = sorted(_POOL_REGIONS) or ["BD"]
+            did_work = False
+            for region in regions:
+                if pool_count(region) >= POOL_TARGET:
+                    continue
+                if get_proxy_count() == 0 and get_cooldown_remaining() > 0:
+                    continue
+                did_work = True
+                acc = await loop.run_in_executor(None, AccountGenerator.generate_pool_one, region)
+                if acc:
+                    total = pool_add([acc], region)
+                    bot_state.log(f"[POOL] +1 ready account ({region}) — pool {pool_count(region)}/{POOL_TARGET}", "info")
+                # Slow drip on direct IP; faster when proxies spread the load.
+                await asyncio.sleep(3 if get_proxy_count() > 0 else 20)
+                break
+            if not did_work:
+                await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await asyncio.sleep(30)
+
+
 async def _housekeeping_loop():
     while True:
         try:
@@ -5200,6 +5314,7 @@ async def main():
     print_info(f"Admin Panel      : http://localhost:{WEB_PORT}/admin-panel")
 
     housekeeping_task = asyncio.create_task(_housekeeping_loop())
+    pool_task = asyncio.create_task(_pool_refill_loop())
     watchdog_task = asyncio.create_task(_squad_watchdog_loop())
 
     existing_teams = load_all_team_files()

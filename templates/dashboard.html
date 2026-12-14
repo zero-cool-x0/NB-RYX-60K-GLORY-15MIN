@@ -752,6 +752,7 @@ let currentSquadExport = null;
 let dismissedNotices = new Set();
 let _cooldownUntilMs = 0;
 let _proxyCount = 0;
+let _poolByRegion = {};
 const clanNameCache = new Map();
 const clanNameRetryAt = new Map();
 
@@ -769,12 +770,14 @@ function toast(msg, type="info"){
 function _applyGeneratorStatus(gs){
     if(!gs) return;
     _proxyCount = Number(gs.proxies || 0);
+    _poolByRegion = (gs.pool && gs.pool.by_region) || {};
     const rem = Number(gs.remaining || 0);
     if(_proxyCount === 0 && rem > 0){
         _cooldownUntilMs = Math.max(_cooldownUntilMs, Date.now() + rem * 1000);
     } else if(rem <= 0){
         _cooldownUntilMs = 0;
     }
+    updateLaunchButton();
 }
 
 function switchTab(name, btn){
@@ -814,19 +817,23 @@ function updateLaunchButton(){
     const txt = document.getElementById("launch-text");
     if(btn.dataset.loading === "true") return;
 
-    const cdLeft = _proxyCount === 0 ? Math.max(0, Math.ceil((_cooldownUntilMs - Date.now()) / 1000)) : 0;
+    const regionEl = document.getElementById("g-region");
+    const poolReady = Number(_poolByRegion[(regionEl ? regionEl.value : "BD")] || 0);
+    const cdLeft = (_proxyCount === 0 && poolReady < count) ? Math.max(0, Math.ceil((_cooldownUntilMs - Date.now()) / 1000)) : 0;
     if(cdLeft > 0){
-        btn.disabled = true;
+        // Launch stays enabled: the server draws from the ready pool and
+        // waits out any cooldown instead of failing.
+        btn.disabled = me.credits < count;
         btn.classList.remove("insufficient");
         btn.classList.add("cooldown");
-        txt.innerText = `Rate-Limit Cooldown (${cdLeft}s) — Wait or Add Proxies`;
+        txt.innerText = `Launch Guild (Cooldown ${cdLeft}s — auto-wait hobe)`;
         return;
     }
     btn.classList.remove("cooldown");
     if(me.credits >= count){
         btn.disabled = false;
         btn.classList.remove("insufficient");
-        txt.innerText = "Launch Guild";
+        txt.innerText = poolReady >= count ? `Launch Guild · ${poolReady} ready` : "Launch Guild";
     } else {
         btn.disabled = true;
         btn.classList.add("insufficient");

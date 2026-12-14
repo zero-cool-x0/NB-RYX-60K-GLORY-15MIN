@@ -317,13 +317,14 @@ img[src*="logo.png"], img[src*="guild-emblem"]{display:block!important;width:100
             <div style="display:flex;align-items:center;gap:10px"><div class="card-ic"><i class="fa-solid fa-network-wired"></i></div><div class="card-title">Guest Generator Proxies (429 Bypass)</div></div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <span id="prx-cd-status" style="font:700 10.5px JetBrains Mono,monospace;color:#6ee7b7">Direct-IP Ready</span>
+                <span id="pool-count" style="font:800 10.5px JetBrains Mono,monospace;padding:3px 9px;border-radius:999px;background:rgba(110,231,183,.12);border:1px solid rgba(110,231,183,.3);color:#6ee7b7">Pool: 0 ready</span>
                 <span id="prx-count" style="font:800 10.5px JetBrains Mono,monospace;padding:3px 9px;border-radius:999px;background:rgba(226,192,109,.12);border:1px solid rgba(226,192,109,.3);color:#ecd084">0 proxies</span>
             </div>
         </div>
         <div class="card-body">
             <div class="info">
                 <i class="fa-solid fa-shield-halved"></i>
-                <div>Paste 1 proxy per line to bypass Garena <b>429 Rate Limits</b> &amp; speed up 4-bot generation. Supported: <code>ip:port</code>, <code>ip:port:user:pass</code>, or <code>http://user:pass@ip:port</code>.</div>
+                <div>Paste 1 proxy per line to bypass Garena <b>429 Rate Limits</b> &amp; speed up 4-bot generation. Supported: <code>ip:port</code>, <code>ip:port:user:pass</code>, or <code>http://user:pass@ip:port</code>. Proxy na thakleo <b>ready-account pool</b> background e account baniye rakhe — launch pool theke instant hoy, cooldown ashle launch fail na kore wait kore.</div>
             </div>
             <div class="field">
                 <label>Rotating HTTP/HTTPS Proxies (1 per line)</label>
@@ -577,6 +578,12 @@ async function loadProxies(){
         if(cntEl) cntEl.innerText = `${d.count || 0} prox${Number(d.count||0)===1?"y":"ies"}`;
         if(boxEl && document.activeElement !== boxEl) boxEl.value = d.proxies || "";
         if(cdEl && d.status){
+            const poolEl = document.getElementById("pool-count");
+            if(poolEl && d.status.pool){
+                const byR = d.status.pool.by_region || {};
+                const parts = Object.keys(byR).map(k => `${k}: ${byR[k]}`).join(" · ");
+                poolEl.innerText = `Pool: ${d.status.pool.total || 0}/${d.status.pool.target || 0} ready${parts ? " (" + parts + ")" : ""}`;
+            }
             if(Number(d.count||0) > 0){
                 cdEl.style.color = "#6ee7b7";
                 cdEl.innerText = `Proxy Rotation Active (${d.count})`;

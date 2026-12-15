@@ -85,6 +85,8 @@ from guest_generator import (
     get_cooldown_status,
     get_proxies_text,
     get_proxy_count,
+    is_banned,
+    mark_banned,
     pool_add,
     pool_count,
     pool_status,
@@ -212,6 +214,8 @@ def _normalize_server_url(url: Optional[str], region: str = "BD") -> str:
     if reg == "IND":
         if not u or "client.ind.freefiremobile.com" in u or "ppmainecoonghj.com" in u:
             return "https://clientbp.freefireind.in"
+    if u and not u.startswith(("http://", "https://")):
+        u = "https://" + u
     return u or _default_client_url(reg)
 
 
@@ -1668,6 +1672,9 @@ def _sync_refresh_jwt(uid: str, password: str, reg: str):
         tok = api.grant_token(uid, password, gop_url, app_version,
                               release_version=release_v, game_version=game_version, lang=lang, region=reg)
         if not tok:
+            _le = str(getattr(api, "last_error", "") or "").lower()
+            if any(w in _le for w in ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted", "403")):
+                return "BANNED"
             return None
         open_id = tok["open_id"]
         access_token = tok["access_token"]
@@ -1690,6 +1697,9 @@ def _sync_refresh_jwt(uid: str, password: str, reg: str):
                 break
             time.sleep(0.25)
         if not res_json:
+            _le = str(getattr(api, "last_error", "") or "").lower()
+            if any(w in _le for w in ("ban", "blocked", "suspend")):
+                return "BANNED"
             return None
 
         def _gd(rj, k):
@@ -1725,6 +1735,9 @@ def _sync_full_login(uid: str, password: str, reg: str):
         tok = api.grant_token(uid, password, gop_url, app_version,
                               release_version=release_v, game_version=game_version, lang=lang, region=reg)
         if not tok:
+            _le = str(getattr(api, "last_error", "") or "").lower()
+            if any(w in _le for w in ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted", "403")):
+                return "BANNED"
             return None
         open_id = tok["open_id"]
         access_token = tok["access_token"]
@@ -1894,6 +1907,11 @@ async def _refresh_jwt_for_join(a: dict, region: str = "BD") -> bool:
         reg = str(region or a.get("region") or "BD").upper()
         loop = asyncio.get_running_loop()
         out = await loop.run_in_executor(None, _sync_refresh_jwt, uid, password, reg)
+        if out == "BANNED":
+            a["banned"] = True
+            mark_banned(uid)
+            bot_state.log(f"[BANNED] UID {uid} is banned by Garena — removed from pool/rotation", "error")
+            return False
         if not out:
             return bool(tok)
         jwt_token, server_url_raw, server_time, account_id, release_v, game_version = out
@@ -2430,6 +2448,9 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
     try:
         _loop = asyncio.get_running_loop()
         _ad = await _loop.run_in_executor(None, _sync_full_login, str(uid), password, region)
+        if _ad == "BANNED":
+            mark_banned(str(uid))
+            return "BANNED"
         if _ad and _ad.get("token"):
             if _ad.get("functional_addrs"):
                 cache_set(str(uid), _ad)
@@ -2896,6 +2917,92 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
             team_state["peers"].pop(uid_str, None)
 
 
+
+async def _replace_banned_bot(group_id: str, old_uid: str):
+    """Swap a Garena-banned team bot for a fresh account: generate (joins the
+    clan inside create_one), update the team file, start its worker."""
+    try:
+        with _DATA_LOCK:
+            data = storage.kv_get(f"team:{group_id}")
+        if not isinstance(data, dict):
+            return
+        clan_id = str(data.get("clan_id") or "")
+        region = str(data.get("region") or "BD").upper()
+        if not clan_id.isdigit():
+            return
+        # Prefer a pooled account; fall back to fresh generation.
+        new_acc = None
+        try:
+            pooled = pool_take(region, 1)
+        except Exception:
+            pooled = []
+        pooled = [a for a in pooled if not is_banned(a.get("uid"))]
+        if pooled:
+            cand = pooled[0]
+            if await _refresh_jwt_for_join(cand, region) and not cand.get("banned"):
+                ok_j, msg_j = await join_clan(
+                    cand.get("jwt_token") or cand.get("token") or "", clan_id,
+                    region=region, server_url=cand.get("server_url"),
+                    release_version=cand.get("release_version"),
+                )
+                cand["clan_joined"] = bool(ok_j)
+                cand["clan_join_msg"] = msg_j
+                new_acc = cand
+        if new_acc is None:
+            loop = asyncio.get_running_loop()
+            rec = await loop.run_in_executor(
+                None,
+                lambda: AccountGenerator.create_one(region=region, clan_id=clan_id, owner_username="__replace__"),
+            )
+            if rec and not is_banned(rec.get("uid")):
+                new_acc = rec
+        if not new_acc:
+            bot_state.log(f"[BANNED] Replacement bot for UID {old_uid} (Squad #{group_id}) not ready yet — pool refill will retry", "warning")
+            return
+        live_rel, live_cv, _ = await _get_version_config_cached(region)
+        team_entry = {
+            "uid": str(new_acc["uid"]),
+            "password": str(new_acc["password"]),
+            "account_id": str(new_acc.get("account_id", "")),
+            "nickname": str(new_acc.get("name") or new_acc.get("nickname") or ""),
+            "jwt_token": str(new_acc.get("jwt_token") or new_acc.get("token") or ""),
+            "server_url": _normalize_server_url(new_acc.get("server_url"), region),
+            "functional_addrs": str(new_acc.get("functional_addrs") or ""),
+            "informational_addrs": str(new_acc.get("informational_addrs") or ""),
+            "server_time": int(new_acc.get("server_time") or time.time()),
+            "release_version": str(new_acc.get("release_version") or live_rel),
+            "client_version": str(new_acc.get("client_version") or live_cv),
+            "clan_joined": bool(new_acc.get("clan_joined")),
+            "clan_join_msg": str(new_acc.get("clan_join_msg") or ""),
+            "aes_ak": new_acc.get("aes_ak", ""),
+            "iv_i": new_acc.get("iv_i", ""),
+        }
+        with _DATA_LOCK:
+            data = storage.kv_get(f"team:{group_id}")
+            if not isinstance(data, dict):
+                return
+            accs = data.get("accounts", [])
+            replaced = False
+            for i, a in enumerate(accs):
+                if str(a.get("uid")) == str(old_uid):
+                    accs[i] = team_entry
+                    replaced = True
+                    break
+            if not replaced:
+                accs.append(team_entry)
+            data["accounts"] = accs
+            storage.kv_set(f"team:{group_id}", data)
+            _invalidate_teams_memo()
+        task = asyncio.create_task(br_engine.account_loop_guest(
+            team_entry["uid"], team_entry["password"], region_override=region,
+            clan_override=clan_id, group_id=str(group_id),
+        ))
+        bot_state.account_workers[team_entry["uid"]] = task
+        bot_state.log(f"[BANNED] Replaced banned UID {old_uid} with fresh bot {team_entry['nickname']} (Squad #{group_id})", "success")
+    except Exception as e:
+        bot_state.log(f"[BANNED] Replacement failed for UID {old_uid}: {e}", "warning")
+
+
 async def account_loop_guest(uid: str, password: str, region_override: Optional[str] = None,
                              clan_override: Optional[str] = None, group_id: str = "default"):
     uid_str = str(uid)
@@ -2907,6 +3014,9 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
             if ad == "BANNED":
                 bot_state.update_status(uid_str, "ERROR")
                 bot_state.log(f"[BANNED] Account {uid_str} banned — stopping worker", "error")
+                mark_banned(uid_str)
+                if group_id and str(group_id) != "default":
+                    asyncio.create_task(_replace_banned_bot(str(group_id), uid_str))
                 break
             if not ad:
                 bot_state.log(f"Login failed for {uid_str}. Retrying in 2s...", "warning")
@@ -3131,6 +3241,45 @@ async def create_four_accounts(
                 *[_refresh_jwt_for_join(a, region) for a in _need_refresh],
                 return_exceptions=True,
             )
+
+        # Drop Garena-banned accounts (dead weight: they can never join or
+        # play) and top the squad back up from the pool / fresh generation.
+        _banned_now = [a for a in accounts if a.get("banned") or is_banned(a.get("uid"))]
+        if _banned_now:
+            accounts = [a for a in accounts if a not in _banned_now]
+            _prog(f"[BANNED] {len(_banned_now)} banned account bad diye notun bot ana hocche...")
+            _top_deadline = time.time() + 180
+            while len(accounts) < count and time.time() < _top_deadline:
+                try:
+                    _extra = pool_take(region, count - len(accounts))
+                except Exception:
+                    _extra = []
+                _extra = [a for a in _extra if not is_banned(a.get("uid"))]
+                if _extra:
+                    await asyncio.gather(
+                        *[_refresh_jwt_for_join(a, region) for a in _extra],
+                        return_exceptions=True,
+                    )
+                    _extra = [a for a in _extra if not a.get("banned")]
+                    accounts.extend(_extra)
+                    launch_meta["done"] = len(accounts)
+                    continue
+                try:
+                    _gen = await asyncio.wait_for(
+                        loop.run_in_executor(None, _gen_batch, count - len(accounts)),
+                        timeout=GENERATE_BATCH_TIMEOUT,
+                    )
+                except Exception:
+                    _gen = []
+                if _gen:
+                    accounts.extend(_gen)
+                    launch_meta["done"] = len(accounts)
+                else:
+                    await asyncio.sleep(6)
+            if not accounts:
+                launch_meta["error"] = "All accounts were banned by Garena and replacements could not be generated yet. No credits were deducted."
+                _prog(f"[ERR] {launch_meta['error']}")
+                return []
 
         # Retry join_clan for any account where initial join didn't report success
         join_tasks = []
@@ -5348,6 +5497,8 @@ async def _squad_watchdog_loop():
                         continue
 
                     if bot_state.is_paused(uid_s) or bot_state.is_paused(acc_id):
+                        continue
+                    if is_banned(uid_s):
                         continue
 
                     live = bot_state.get_account(acc_id) or bot_state.get_account(uid_s)

@@ -395,6 +395,49 @@ def pool_count(region: str) -> int:
         return sum(1 for a in _pool_load() if str(a.get("region") or "BD").upper() == r)
 
 
+
+_BANNED_KEY = "banned_uids"
+
+
+def _banned_set() -> set:
+    try:
+        return {str(x) for x in (storage.kv_get(_BANNED_KEY) or [])}
+    except Exception:
+        return set()
+
+
+def mark_banned(uid: Any) -> None:
+    """Record a Garena-banned account so it is never reused."""
+    uid_s = str(uid or "")
+    if not uid_s:
+        return
+    try:
+        cur = _banned_set()
+        if uid_s not in cur:
+            cur.add(uid_s)
+            storage.kv_set(_BANNED_KEY, sorted(cur)[-2000:])
+    except Exception:
+        pass
+    pool_remove_uid(uid_s)
+
+
+def is_banned(uid: Any) -> bool:
+    return str(uid or "") in _banned_set()
+
+
+def pool_remove_uid(uid: Any) -> int:
+    uid_s = str(uid or "")
+    if not uid_s:
+        return 0
+    with _POOL_LOCK:
+        items = _pool_load()
+        rest = [a for a in items if str(a.get("uid")) != uid_s]
+        removed = len(items) - len(rest)
+        if removed:
+            _pool_save(rest)
+        return removed
+
+
 def pool_take(region: str, count: int) -> List[Dict[str, Any]]:
     """Pop up to `count` ready accounts for `region` (oldest first)."""
     r = str(region or "BD").upper()
@@ -405,7 +448,10 @@ def pool_take(region: str, count: int) -> List[Dict[str, Any]]:
         items = _pool_load()
         taken: List[Dict[str, Any]] = []
         rest: List[Dict[str, Any]] = []
+        banned = _banned_set()
         for a in items:
+            if str(a.get("uid")) in banned:
+                continue  # purge banned accounts from the pool
             if len(taken) < want and str(a.get("region") or "BD").upper() == r:
                 taken.append(a)
             else:
@@ -422,8 +468,11 @@ def pool_add(accounts: List[Dict[str, Any]], region: str) -> int:
         items = _pool_load()
         seen = {str(a.get("uid")) for a in items}
         now = time.time()
+        banned = _banned_set()
         for a in accounts or []:
             if not isinstance(a, dict) or not a.get("uid") or not a.get("password"):
+                continue
+            if str(a.get("uid")) in banned:
                 continue
             uid_s = str(a.get("uid"))
             if uid_s in seen:

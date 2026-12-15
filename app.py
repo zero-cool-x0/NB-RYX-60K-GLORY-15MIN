@@ -1711,6 +1711,169 @@ def _sync_refresh_jwt(uid: str, password: str, reg: str):
             pass
 
 
+
+def _sync_full_login(uid: str, password: str, reg: str):
+    """Full worker login via the generator's proven requests path
+    (grant -> MajorLogin -> GetLoginData). Returns an account_data dict
+    compatible with process_account_uid_pass, or None."""
+    chosen_proxy = _pick_egress_proxy()
+    sess = _build_session(proxy_url=chosen_proxy)
+    api = GarenaClient(sess, proxy_url=chosen_proxy)
+    try:
+        release_v, game_version, login_url, gop_url, app_version = fetch_version_config(reg, sess)
+        lang = GenConfig.REGION_LANG.get(reg, "en") if hasattr(GenConfig, "REGION_LANG") else "en"
+        tok = api.grant_token(uid, password, gop_url, app_version,
+                              release_version=release_v, game_version=game_version, lang=lang, region=reg)
+        if not tok:
+            return None
+        open_id = tok["open_id"]
+        access_token = tok["access_token"]
+        platform = tok.get("platform", 4)
+        dev = _get_device_for_uid(uid)
+        dev_prof = {
+            "model": dev.get("model", "Xiaomi POCO X3"),
+            "system_software": dev.get("system_software", "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)"),
+            "gpu_renderer": dev.get("gpu_renderer", "Adreno (TM) 618"),
+            "gpu_version": dev.get("gpu_version", ""),
+        }
+        res_json = None
+        login_payload = b""
+        for _att in range(3):
+            mp, lp = build_login_and_data_payloads(
+                access_token, open_id, platform, game_version, lang, reg,
+                dev.get("client_ip"), device_id=dev.get("unique_device_id"), device_profile=dev_prof,
+            )
+            res_json = api.major_login(mp, login_url, release_v)
+            if res_json and (("8" in res_json) or (8 in res_json)):
+                login_payload = lp
+                break
+            time.sleep(0.25)
+        if not res_json:
+            return None
+
+        def _gd(rj, k):
+            v = rj.get(str(k))
+            if isinstance(v, dict) and "data" in v:
+                return v["data"]
+            if k in rj and not isinstance(rj[k], dict):
+                return rj[k]
+            return None
+
+        jwt_token = _gd(res_json, 8)
+        server_url_raw = _gd(res_json, 10)
+        account_id = _gd(res_json, 1)
+        if not jwt_token:
+            return None
+        if not server_url_raw:
+            api.choose_region(reg, jwt_token, login_url, release_v)
+            for _att2 in range(3):
+                mp2, lp2 = build_login_and_data_payloads(
+                    access_token, open_id, platform, game_version, lang, reg,
+                    dev.get("client_ip"), device_id=dev.get("unique_device_id"), device_profile=dev_prof,
+                )
+                res2 = api.major_login(mp2, login_url, release_v)
+                if res2 and (("10" in res2) or (10 in res2)):
+                    res_json = res2
+                    login_payload = lp2
+                    jwt_token = _gd(res_json, 8) or jwt_token
+                    server_url_raw = _gd(res_json, 10)
+                    account_id = _gd(res_json, 1) or account_id
+                    break
+                time.sleep(0.25)
+        if not server_url_raw:
+            return None
+
+        server_time = _gd(res_json, 21)
+        aes_ak = _gd(res_json, 22)
+        iv_i = _gd(res_json, 23)
+        if "__RAW_HEX__" in res_json and "__OFFSET__" in res_json:
+            try:
+                _raw = bytes.fromhex(res_json["__RAW_HEX__"])[int(res_json["__OFFSET__"]):]
+                _off = 0
+                _rf = {}
+                while _off < len(_raw):
+                    _tag, _off = decode_varint(_raw, _off)
+                    if _tag is None:
+                        break
+                    _fn, _wt = _tag >> 3, _tag & 7
+                    if _wt == 0:
+                        _, _off = decode_varint(_raw, _off)
+                    elif _wt == 2:
+                        _ln, _off = decode_varint(_raw, _off)
+                        if _ln is None or _off + _ln > len(_raw):
+                            break
+                        _rf[_fn] = _raw[_off:_off + _ln]
+                        _off += _ln
+                    elif _wt == 1:
+                        _off += 8
+                    elif _wt == 5:
+                        _off += 4
+                    else:
+                        break
+                if isinstance(_rf.get(22), (bytes, bytearray)) and len(_rf[22]) == 16:
+                    aes_ak = _rf[22]
+                if isinstance(_rf.get(23), (bytes, bytearray)) and len(_rf[23]) == 16:
+                    iv_i = _rf[23]
+            except Exception:
+                pass
+
+        def _to_bytes(v, default):
+            if isinstance(v, (bytes, bytearray)) and len(v) == 16:
+                return bytes(v)
+            if isinstance(v, str) and len(v) == 16:
+                return v.encode("latin1")
+            return default
+
+        level = 2
+        exp = 48
+        likes = 0
+        nickname = f"ɴʙʀʏx{str(uid)[-4:]}"
+        func_addrs = "" if reg == "IND" else "202.81.106.94:39699"
+        info_addrs = "" if reg == "IND" else "202.81.106.13:39801"
+        try:
+            ld_data = api.get_login_data(login_payload, jwt_token, server_url_raw, release_v, retries=3)
+            if ld_data:
+                def _gf(f, d=None):
+                    v = ld_data.get(str(f), {}).get("data") if isinstance(ld_data.get(str(f)), dict) else ld_data.get(str(f))
+                    return v if v is not None else d
+                level = int(_gf(6, 2) or 2)
+                exp = int(_gf(7, 48) or 48)
+                likes = int(_gf(8, 0) or 0)
+                nickname = _gf(4, nickname) or nickname
+                func_addrs = _gf(14, func_addrs) or func_addrs
+                info_addrs = _gf(32, info_addrs) or info_addrs
+                if _gf(1):
+                    account_id = _gf(1)
+        except Exception:
+            pass
+
+        return {
+            "uid": str(uid),
+            "password": password,
+            "account_id": str(account_id or uid),
+            "nickname": nickname,
+            "region": reg,
+            "level": level,
+            "exp": exp,
+            "likes": likes,
+            "token": jwt_token,
+            "server_url": _normalize_server_url(server_url_raw, reg),
+            "functional_addrs": func_addrs,
+            "informational_addrs": info_addrs,
+            "access_token": access_token,
+            "release_version": release_v,
+            "client_version": game_version,
+            "aes_ak": _to_bytes(aes_ak, AES_KEY),
+            "iv_i": _to_bytes(iv_i, AES_IV),
+            "server_time": int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time()),
+        }
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
 async def _refresh_jwt_for_join(a: dict, region: str = "BD") -> bool:
     """Garena JWTs expire after ~8 hours. Pool accounts can sit for days, so
     their stored token is usually dead by launch time and the guild join
@@ -2191,7 +2354,17 @@ async def gl_get_login_data(payload: bytes, jwt_token: str, server_url: str, rel
 async def process_account_uid_pass(uid: str, password: str, region_override: Optional[str] = None) -> Optional[Any]:
     cached = cache_get(str(uid))
     if cached and cached.get("functional_addrs"):
-        return cached
+        # Garena JWTs die after ~8h. A cached entry can outlive its token
+        # (cache TTL vs token expiry), and a dead token makes the worker's
+        # game-server login fail forever -> bot sits OFFLINE in the guild.
+        _fresh, _ = _jwt_is_fresh(
+            cached.get("token") or "",
+            server_time=cached.get("server_time"),
+            cached_at=cached.get("cached_at") or cached.get("timestamp"),
+        )
+        if _fresh:
+            return cached
+        bot_state.log(f"[AUTH] Cached JWT expired for {uid} — doing a fresh login", "info")
 
     region = (region_override or "BD").upper()
     release_v, app_version, login_url = await _get_version_config_cached(region)
@@ -2203,7 +2376,12 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                     acc_list = json.load(f)
                     if isinstance(acc_list, list):
                         for acc in acc_list:
-                            if str(acc.get("uid")) == str(uid) and acc.get("jwt_token") and acc.get("functional_addrs"):
+                            _acc_fresh, _ = _jwt_is_fresh(
+                                acc.get("jwt_token") or "",
+                                server_time=acc.get("server_time"),
+                                cached_at=acc.get("pooled_at") or acc.get("cached_at") or 0,
+                            )
+                            if str(acc.get("uid")) == str(uid) and acc.get("jwt_token") and acc.get("functional_addrs") and _acc_fresh:
                                 ak = acc.get("aes_ak")
                                 if isinstance(ak, str) and ak:
                                     try:
@@ -2244,6 +2422,18 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                                 return account_data
             except Exception:
                 pass
+
+    # Preferred: full login through the generator's requests path (the same
+    # stack account generation uses). Falls back to the legacy path below.
+    try:
+        _loop = asyncio.get_running_loop()
+        _ad = await _loop.run_in_executor(None, _sync_full_login, str(uid), password, region)
+        if _ad and _ad.get("token"):
+            if _ad.get("functional_addrs"):
+                cache_set(str(uid), _ad)
+            return _ad
+    except Exception as _e:
+        bot_state.log(f"[AUTH] Sync login failed for {uid}: {_e} — trying legacy login", "warning")
 
     _BAN_CODES = {1013, 1014, 1015, 10013, 10014, 10015, 4026531857}
     _BAN_WORDS = ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted")

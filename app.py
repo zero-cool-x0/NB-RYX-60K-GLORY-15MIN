@@ -73,6 +73,9 @@ import infoClan_pb2
 from message_ids import MESSAGE_ID_TO_NAME
 from guest_generator import (
     AccountGenerator,
+    GarenaClient,
+    _build_session,
+    _pick_egress_proxy,
     Config as GenConfig,
     POOL_TARGET,
     build_login_and_data_payloads,
@@ -1652,6 +1655,102 @@ def _create_clan_payload(clan_id: str) -> Optional[bytes]:
         return None
 
 
+
+def _sync_refresh_jwt(uid: str, password: str, reg: str):
+    """Sync re-login via the generator's proven requests path.
+    Returns (jwt, server_url, server_time, account_id, release_v, game_version) or None."""
+    chosen_proxy = _pick_egress_proxy()
+    sess = _build_session(proxy_url=chosen_proxy)
+    api = GarenaClient(sess, proxy_url=chosen_proxy)
+    try:
+        release_v, game_version, login_url, gop_url, app_version = fetch_version_config(reg, sess)
+        lang = GenConfig.REGION_LANG.get(reg, "en") if hasattr(GenConfig, "REGION_LANG") else "en"
+        tok = api.grant_token(uid, password, gop_url, app_version,
+                              release_version=release_v, game_version=game_version, lang=lang, region=reg)
+        if not tok:
+            return None
+        open_id = tok["open_id"]
+        access_token = tok["access_token"]
+        platform = tok.get("platform", 4)
+        dev = _get_device_for_uid(uid)
+        dev_prof = {
+            "model": dev.get("model", "Xiaomi POCO X3"),
+            "system_software": dev.get("system_software", "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)"),
+            "gpu_renderer": dev.get("gpu_renderer", "Adreno (TM) 618"),
+            "gpu_version": dev.get("gpu_version", ""),
+        }
+        res_json = None
+        for _att in range(3):
+            mp, _lp = build_login_and_data_payloads(
+                access_token, open_id, platform, game_version, lang, reg,
+                dev.get("client_ip"), device_id=dev.get("unique_device_id"), device_profile=dev_prof,
+            )
+            res_json = api.major_login(mp, login_url, release_v)
+            if res_json and (("8" in res_json) or (8 in res_json)):
+                break
+            time.sleep(0.25)
+        if not res_json:
+            return None
+
+        def _gd(rj, k):
+            v = rj.get(str(k))
+            if isinstance(v, dict) and "data" in v:
+                return v["data"]
+            if k in rj and not isinstance(rj[k], dict):
+                return rj[k]
+            return None
+
+        jwt_token = _gd(res_json, 8)
+        if not jwt_token:
+            return None
+        return (jwt_token, _gd(res_json, 10), _gd(res_json, 21), _gd(res_json, 1), release_v, game_version)
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+async def _refresh_jwt_for_join(a: dict, region: str = "BD") -> bool:
+    """Garena JWTs expire after ~8 hours. Pool accounts can sit for days, so
+    their stored token is usually dead by launch time and the guild join
+    silently fails (bots matchmake but never appear in the guild). Re-login
+    with uid+password to get a fresh JWT before joining. Returns True when
+    the account dict now holds a usable token."""
+    try:
+        tok = a.get("jwt_token") or a.get("token") or ""
+        cached_at = a.get("pooled_at") or a.get("cached_at") or 0
+        fresh, _ = _jwt_is_fresh(tok, server_time=a.get("server_time"), cached_at=cached_at)
+        if tok and fresh and cached_at:
+            return True
+        uid = str(a.get("uid") or "")
+        password = str(a.get("password") or "")
+        if not uid or not password:
+            return bool(tok)
+        reg = str(region or a.get("region") or "BD").upper()
+        loop = asyncio.get_running_loop()
+        out = await loop.run_in_executor(None, _sync_refresh_jwt, uid, password, reg)
+        if not out:
+            return bool(tok)
+        jwt_token, server_url_raw, server_time, account_id, release_v, game_version = out
+        a["jwt_token"] = jwt_token
+        a["token"] = jwt_token
+        if server_url_raw:
+            a["server_url"] = _normalize_server_url(server_url_raw, reg)
+        if server_time and str(server_time).isdigit():
+            a["server_time"] = int(server_time)
+        if account_id:
+            a["account_id"] = str(account_id)
+        a["release_version"] = release_v
+        a["client_version"] = game_version
+        a["cached_at"] = time.time()
+        bot_state.log(f"[CLAN] Refreshed expired JWT for UID {uid} before guild join", "info")
+        return True
+    except Exception as e:
+        bot_state.log(f"[CLAN] JWT refresh failed for UID {a.get('uid')}: {e}", "warning")
+        return bool(a.get("jwt_token") or a.get("token"))
+
+
 async def join_clan(jwt_token: str, clan_id: str, region: str = "BD",
                     server_url: Optional[str] = None, release_version: Optional[str] = None) -> Tuple[bool, str]:
     try:
@@ -2823,6 +2922,15 @@ async def create_four_accounts(
         launch_meta["stage_text"] = f"Joining guild {clan_id} & preparing squad..."
 
         live_rel, live_cv, _ = await _get_version_config_cached(region)
+
+        # Pool accounts can sit for days; Garena JWTs expire after ~8h, so a
+        # stale token makes the guild join fail silently. Refresh first.
+        _need_refresh = [a for a in accounts if str(clan_id).strip().isdigit() and not a.get("clan_joined")]
+        if _need_refresh:
+            await asyncio.gather(
+                *[_refresh_jwt_for_join(a, region) for a in _need_refresh],
+                return_exceptions=True,
+            )
 
         # Retry join_clan for any account where initial join didn't report success
         join_tasks = []
@@ -5001,6 +5109,17 @@ async def _squad_watchdog_loop():
                                     server_url=a.get("server_url"),
                                     release_version=a.get("release_version"),
                                 )
+                                if not ok_j:
+                                    # Stored JWT may be expired (Garena tokens last ~8h):
+                                    # re-login for a fresh token and retry the join once.
+                                    _ra = {"uid": uid_s, "password": pwd, "jwt_token": tok,
+                                           "server_time": a.get("server_time"), "pooled_at": 0}
+                                    if await _refresh_jwt_for_join(_ra, reg):
+                                        ok_j, msg_j = await join_clan(
+                                            _ra.get("jwt_token") or tok, cid, region=reg,
+                                            server_url=_ra.get("server_url") or a.get("server_url"),
+                                            release_version=_ra.get("release_version") or a.get("release_version"),
+                                        )
                                 if ok_j:
                                     _update_team_clan_status(gid, uid_s, True, msg_j)
 

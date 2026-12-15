@@ -1698,7 +1698,7 @@ def _sync_refresh_jwt(uid: str, password: str, reg: str):
             time.sleep(0.25)
         if not res_json:
             _le = str(getattr(api, "last_error", "") or "").lower()
-            if any(w in _le for w in ("ban", "blocked", "suspend")):
+            if any(w in _le for w in ("ban", "blocked", "suspend", "http 400", "http 403")):
                 return "BANNED"
             return None
 
@@ -1762,6 +1762,9 @@ def _sync_full_login(uid: str, password: str, reg: str):
                 break
             time.sleep(0.25)
         if not res_json:
+            _le = str(getattr(api, "last_error", "") or "").lower()
+            if any(w in _le for w in ("ban", "blocked", "suspend", "http 400", "http 403")):
+                return "BANNED"
             return None
 
         def _gd(rj, k):
@@ -1888,7 +1891,7 @@ def _sync_full_login(uid: str, password: str, reg: str):
             pass
 
 
-async def _refresh_jwt_for_join(a: dict, region: str = "BD") -> bool:
+async def _refresh_jwt_for_join(a: dict, region: str = "BD", force: bool = False) -> bool:
     """Garena JWTs expire after ~8 hours. Pool accounts can sit for days, so
     their stored token is usually dead by launch time and the guild join
     silently fails (bots matchmake but never appear in the guild). Re-login
@@ -1898,7 +1901,7 @@ async def _refresh_jwt_for_join(a: dict, region: str = "BD") -> bool:
         tok = a.get("jwt_token") or a.get("token") or ""
         cached_at = a.get("pooled_at") or a.get("cached_at") or 0
         fresh, _ = _jwt_is_fresh(tok, server_time=a.get("server_time"), cached_at=cached_at)
-        if tok and fresh and cached_at:
+        if tok and fresh and cached_at and not force:
             return True
         uid = str(a.get("uid") or "")
         password = str(a.get("password") or "")
@@ -3302,6 +3305,35 @@ async def create_four_accounts(
                         a_obj["clan_join_msg"] = jr[1]
             except Exception:
                 pass
+
+        # Join failures are usually a stale JWT (Garena 401): force a fresh
+        # login for the failures and retry the join once.
+        _join_failed = [a for a in accounts if str(clan_id).strip().isdigit() and not a.get("clan_joined") and not a.get("banned")]
+        if _join_failed:
+            await asyncio.gather(
+                *[_refresh_jwt_for_join(a, region, force=True) for a in _join_failed],
+                return_exceptions=True,
+            )
+            _retry = [a for a in _join_failed if not a.get("banned") and (a.get("jwt_token") or a.get("token"))]
+            if _retry:
+                try:
+                    _res2 = await asyncio.wait_for(
+                        asyncio.gather(
+                            *[join_clan(a.get("jwt_token") or a.get("token"), str(clan_id), region=region,
+                                        server_url=_normalize_server_url(a.get("server_url"), region),
+                                        release_version=a.get("release_version") or live_rel) for a in _retry],
+                            return_exceptions=True,
+                        ),
+                        timeout=8.0,
+                    )
+                    for a_obj, jr in zip(_retry, _res2):
+                        if isinstance(jr, tuple) and jr[0]:
+                            a_obj["clan_joined"] = True
+                            a_obj["clan_join_msg"] = jr[1]
+                        elif isinstance(jr, tuple):
+                            a_obj["clan_join_msg"] = jr[1]
+                except Exception:
+                    pass
 
         team_accounts = [
             {
@@ -5524,7 +5556,7 @@ async def _squad_watchdog_loop():
                                     # re-login for a fresh token and retry the join once.
                                     _ra = {"uid": uid_s, "password": pwd, "jwt_token": tok,
                                            "server_time": a.get("server_time"), "pooled_at": 0}
-                                    if await _refresh_jwt_for_join(_ra, reg):
+                                    if await _refresh_jwt_for_join(_ra, reg, force=True):
                                         ok_j, msg_j = await join_clan(
                                             _ra.get("jwt_token") or tok, cid, region=reg,
                                             server_url=_ra.get("server_url") or a.get("server_url"),

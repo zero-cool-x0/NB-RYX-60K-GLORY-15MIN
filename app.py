@@ -1866,6 +1866,7 @@ def _sync_full_login(uid: str, password: str, reg: str):
             "aes_ak": _to_bytes(aes_ak, AES_KEY),
             "iv_i": _to_bytes(iv_i, AES_IV),
             "server_time": int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time()),
+            "login_at": time.time(),
         }
     finally:
         try:
@@ -2417,6 +2418,7 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                                     "aes_ak": ak,
                                     "iv_i": iv,
                                     "server_time": int(acc.get("server_time") or time.time()),
+                                    "login_at": float(acc.get("pooled_at") or acc.get("cached_at") or 0),
                                 }
                                 cache_set(str(uid), account_data)
                                 return account_data
@@ -2573,6 +2575,7 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
             "aes_ak": aes_ak,
             "iv_i": iv_i,
             "server_time": int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time()),
+            "login_at": time.time(),
         }
 
         if func_addrs:
@@ -2717,10 +2720,17 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         bot_state.register_writer(uid_str, writer)
         optimize_tcp_socket(writer.get_extra_info("socket"))
 
+        _st_base = int(account_data.get("server_time") or time.time())
+        _login_at = float(account_data.get("login_at") or 0)
+        # The startup packet carries Garena server time. A cached login can be
+        # hours old; sending its stale timestamp makes the game server drop
+        # the connection immediately (bot shows OFFLINE). Advance it by the
+        # wall-clock time elapsed since login.
+        _eff_server_time = _st_base + max(0, int(time.time() - _login_at)) if _login_at else _st_base
         tcp_online = await build_tcp_startup_packet(
             account_id=account_id,
             token=account_data.get("token") or "",
-            server_time=account_data.get("server_time") or int(time.time()),
+            server_time=_eff_server_time,
             key=key,
             iv=iv,
             region=region,
@@ -4490,6 +4500,54 @@ def _extract_guild_main_info(raw_bytes: bytes, cid: str, default_region: str) ->
     return None
 
 
+
+async def _mint_clan_auth_candidate(region: str = "BD"):
+    """When every stored token is expired (e.g. right after a redeploy),
+    clan info sync fails and guild names/glory stop showing. Log in one
+    known account (team/pool/storage) to mint a fresh candidate."""
+    reg = str(region or "BD").upper()
+    pairs = []
+    try:
+        for t in load_all_team_files():
+            for a in t.get("accounts", []):
+                if a.get("uid") and a.get("password"):
+                    pairs.append((str(a["uid"]), str(a["password"])))
+    except Exception:
+        pass
+    if not pairs:
+        try:
+            for a in (storage.kv_get("accounts") or []):
+                if isinstance(a, dict) and a.get("uid") and a.get("password"):
+                    pairs.append((str(a["uid"]), str(a["password"])))
+        except Exception:
+            pass
+    if not pairs:
+        try:
+            for a in (storage.kv_get("pool_accounts") or []):
+                if isinstance(a, dict) and a.get("uid") and a.get("password"):
+                    pairs.append((str(a["uid"]), str(a["password"])))
+        except Exception:
+            pass
+    seen = set()
+    for uid, pw in pairs:
+        if uid in seen:
+            continue
+        seen.add(uid)
+        try:
+            loop = asyncio.get_running_loop()
+            ad = await loop.run_in_executor(None, _sync_full_login, uid, pw, reg)
+            if ad and ad.get("token"):
+                if ad.get("functional_addrs"):
+                    cache_set(uid, ad)
+                bot_state.log(f"[CLAN] Minted fresh clan-info auth via UID {uid}", "info")
+                return (ad["token"], _normalize_server_url(ad.get("server_url"), reg), int(ad.get("server_time") or 0))
+        except Exception:
+            continue
+        if len(seen) >= 3:
+            break
+    return None
+
+
 async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = False) -> dict:
     cid = str(clan_id or "").strip()
     if not cid or not cid.isdigit():
@@ -4513,7 +4571,10 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
     member_glory_map: Dict[str, int] = {}
     sync_ok = False
     cands = _pick_clan_auth_candidates(region)
-    if cands:
+    async def _try_clan_cands(_cands):
+        nonlocal info_res, sync_ok
+        if not _cands:
+            return
         try:
             rel_ver, _, _ = await _get_version_config_cached(region)
             req_msg = infoClan_pb2.GuildReq()
@@ -4521,7 +4582,7 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
             req_msg.garena = 1
             payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(req_msg.SerializeToString(), AES.block_size))
             hc = _get_app_http_client()
-            for tok, base_url, srv_t in cands[:4]:
+            for tok, base_url, srv_t in _cands[:4]:
                 hdrs = {
                     "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
                     "Accept": "*/*",
@@ -4557,6 +4618,14 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
                     continue
         except Exception:
             pass
+
+    await _try_clan_cands(cands)
+    if not sync_ok:
+        # All stored tokens may be expired (common right after a redeploy):
+        # mint a fresh auth candidate by logging in a known account, retry.
+        _minted = await _mint_clan_auth_candidate(region)
+        if _minted:
+            await _try_clan_cands([_minted])
 
     if sync_ok:
         ch["last_sync_ok"] = True

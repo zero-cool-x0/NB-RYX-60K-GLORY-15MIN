@@ -7,6 +7,7 @@ GLORIX — Fast & Stable Guest Account Generator, Bio Updater & Clan Join Helper
 - Non-429 Top-Up Pass so 4-Bot Squads Complete Reliably
 """
 
+import base64
 import hmac
 import hashlib
 import re
@@ -647,9 +648,14 @@ def create_proto(fields: Dict[Any, Any]) -> bytes:
 _FIELD_102_BYTES = create_proto({8: 3602980918476556118})
 
 
-def _save_device_entries(uid_keys: List[str], device_id: str, client_ip: str, dev_tuple: Optional[Tuple[str, str, str, str]] = None) -> None:
+def _save_device_entries(uid_keys: List[str], device_id: str, client_ip: str, dev_tuple: Optional[Tuple[str, str, str, str]] = None, region: str = "BD", area: Optional[Tuple[str, str, int]] = None, fp: Optional[Dict[str, Any]] = None) -> None:
     model, sys_sw, gpu_r, gpu_v = dev_tuple or random.choice(DEVICES)
     brand = model.split()[0] if model else "Xiaomi"
+    if area:
+        _city, _state, _f92 = area
+    else:
+        _city, _state = random.choice(REGIONAL_AREAS.get(str(region).upper(), REGIONAL_AREAS["BD"]))
+        _f92 = random.randint(5000, 9000)
     entry = {
         "unique_device_id": device_id,
         "client_ip": client_ip,
@@ -658,7 +664,18 @@ def _save_device_entries(uid_keys: List[str], device_id: str, client_ip: str, de
         "gpu_renderer": gpu_r,
         "gpu_version": gpu_v,
         "system_software": sys_sw,
+        "area_city": _city,
+        "area_state": _state,
+        "field92": _f92,
+        "fp57": uuid.uuid4().hex,
+        "fp94": base64.b64encode(os.urandom(75)).decode(),
+        "fp74": _rand_apk_suffix(),
+        "fp104": random.randint(18000, 32000),
+        "fp_screen": list(random.choice([(2400, 1080), (2340, 1080), (2408, 1080), (2200, 1080), (1600, 720), (1666, 750)])),
+        "fp_mem": [random.randint(90000, 115000), random.randint(85000, 105000), random.randint(2000, 3200), random.randint(500, 900)],
     }
+    if isinstance(fp, dict):
+        entry.update({k: v for k, v in fp.items() if v})
     if db is not None and hasattr(db, "db_device_set"):
         for k in uid_keys:
             if k:
@@ -683,6 +700,11 @@ def _save_device_entries(uid_keys: List[str], device_id: str, client_ip: str, de
 
 def _save_device_entry(uid_key: str, device_id: str, client_ip: str, dev_tuple: Optional[Tuple[str, str, str, str]] = None) -> None:
     _save_device_entries([uid_key], device_id, client_ip, dev_tuple=dev_tuple)
+
+
+def _rand_apk_suffix() -> str:
+    _chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    return "".join(random.choice(_chars) for _ in range(22))
 
 
 SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
@@ -836,7 +858,13 @@ def build_login_and_data_payloads(
         client_ip = random.choice(ip_pool)
 
     major_login = dict(_REAL_CLIENT_PROFILE)
-    area_city, area_state = random.choice(REGIONAL_AREAS.get(reg_upper, REGIONAL_AREAS["BD"]))
+    # Area must stay stable per device: the same device_id appearing in a
+    # different city minutes later trips Garena's protection system.
+    _dp = device_profile if isinstance(device_profile, dict) else {}
+    area_city = _dp.get("area_city")
+    area_state = _dp.get("area_state")
+    if not area_city or not area_state:
+        area_city, area_state = random.choice(REGIONAL_AREAS.get(reg_upper, REGIONAL_AREAS["BD"]))
     major_login[90] = area_city
     major_login[91] = area_state
     major_login[107] = _VERCFG_SIGN_CACHE.get(reg_upper, DEFAULT_VERCFG_SIGN)
@@ -849,6 +877,24 @@ def build_login_and_data_payloads(
             major_login[18] = str(device_profile["gpu_version"])
         if device_profile.get("model"):
             major_login[25] = str(device_profile["model"])
+        # Per-device fingerprint: identical values across every account are a
+        # bot signature Garena's protection system flags.
+        if device_profile.get("fp57") and os.environ.get("GLORIX_FP57", "1") == "1":
+            major_login[57] = str(device_profile["fp57"])
+        # NOTE: fields 74/77/94 carry structured client values; randomizing
+        # them breaks MajorLogin (HTTP 400), so they keep profile defaults.
+        if device_profile.get("fp104"):
+            major_login[104] = int(device_profile["fp104"])
+        _scr = device_profile.get("fp_screen")
+        if isinstance(_scr, (list, tuple)) and len(_scr) == 2:
+            major_login[12] = int(_scr[0])
+            major_login[13] = int(_scr[1])
+        _mem = device_profile.get("fp_mem")
+        if isinstance(_mem, (list, tuple)) and len(_mem) == 4:
+            major_login[60] = int(_mem[0]); major_login[61] = int(_mem[1])
+            major_login[62] = int(_mem[2]); major_login[63] = int(_mem[3])
+            major_login[64] = int(_mem[1]); major_login[65] = int(_mem[0])
+            major_login[66] = int(_mem[1]); major_login[67] = int(_mem[0])
     major_login.update({
         3:   now_str_val,
         4:   "free fire",
@@ -874,7 +920,7 @@ def build_login_and_data_payloads(
         86:  "OpenGLES2",
         87:  4095,
         88:  plat_int,
-        92:  random.randint(5000, 9000),
+        92:  int(_dp.get("field92") or random.randint(5000, 9000)),
         93:  "android",
         95:  111207,
         97:  1,
@@ -1502,13 +1548,27 @@ class AccountGenerator:
                     client_ip = random.choice(REGIONAL_IPS.get(reg_upper, REGIONAL_IPS["BD"]))
                     device_id = f"Google|{uuid.uuid4()}"
                     dev_tuple = random.choice(DEVICES)
+                    _a_city, _a_state = random.choice(REGIONAL_AREAS.get(reg_upper, REGIONAL_AREAS["BD"]))
+                    _a_f92 = random.randint(5000, 9000)
+                    _fp = {
+                        "fp57": uuid.uuid4().hex,
+                        "fp94": base64.b64encode(os.urandom(75)).decode(),
+                        "fp74": _rand_apk_suffix(),
+                        "fp104": random.randint(18000, 32000),
+                        "fp_screen": list(random.choice([(2400, 1080), (2340, 1080), (2408, 1080), (2200, 1080), (1600, 720), (1666, 750)])),
+                        "fp_mem": [random.randint(90000, 115000), random.randint(85000, 105000), random.randint(2000, 3200), random.randint(500, 900)],
+                    }
                     dev_prof = {
                         "model": dev_tuple[0],
                         "system_software": dev_tuple[1],
                         "gpu_renderer": dev_tuple[2],
                         "gpu_version": dev_tuple[3],
+                        "area_city": _a_city,
+                        "area_state": _a_state,
+                        "field92": _a_f92,
+                        **_fp,
                     }
-                    _save_device_entries([str(uid), str(open_id)], device_id, client_ip, dev_tuple=dev_tuple)
+                    _save_device_entries([str(uid), str(open_id)], device_id, client_ip, dev_tuple=dev_tuple, region=reg_upper, area=(_a_city, _a_state, _a_f92), fp=_fp)
 
                     nick = generate_random_name(clean_prefix)
                     mreg_ok = False
@@ -1522,6 +1582,7 @@ class AccountGenerator:
                         _smallcaps.get(c, c) for c in unicodedata.normalize("NFKD", clean_prefix)
                         if _smallcaps.get(c, c).isascii() and _smallcaps.get(c, c).isalnum()
                     ).upper() or "NBRYX"
+                    time.sleep(random.uniform(0.6, 1.6))
                     for _nick_try in range(4):
                         _use_prefix = clean_prefix if _nick_try < 2 else _ascii_prefix
                         nick = generate_random_name(_use_prefix)
@@ -1538,6 +1599,7 @@ class AccountGenerator:
 
                     res_json = None
                     login_payload = b""
+                    time.sleep(random.uniform(0.8, 2.0))
                     for _login_att in range(3):
                         mp, lp = build_login_and_data_payloads(
                             access_token, open_id, platform, game_version, lang, reg_upper, client_ip, device_id=device_id, device_profile=dev_prof

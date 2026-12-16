@@ -1085,6 +1085,26 @@ def _get_device_for_uid(uid: str) -> dict:
         devs = d if isinstance(d, dict) else {}
         k = str(uid)
         if k in devs and isinstance(devs[k], dict) and devs[k].get("unique_device_id"):
+            if not devs[k].get("fp57"):
+                import base64 as _b64
+                devs[k]["fp57"] = uuid.uuid4().hex
+                devs[k]["fp94"] = _b64.b64encode(os.urandom(75)).decode()
+                _chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                devs[k]["fp74"] = "".join(random.choice(_chars) for _ in range(22))
+                devs[k]["fp104"] = random.randint(18000, 32000)
+                devs[k]["fp_screen"] = list(random.choice([(2400, 1080), (2340, 1080), (2408, 1080), (2200, 1080), (1600, 720), (1666, 750)]))
+                devs[k]["fp_mem"] = [random.randint(90000, 115000), random.randint(85000, 105000), random.randint(2000, 3200), random.randint(500, 900)]
+                storage.kv_set("devices", devs)
+            if not devs[k].get("area_city"):
+                try:
+                    from guest_generator import REGIONAL_AREAS as _RA
+                    _c, _st = random.choice(_RA.get("BD", [("Dhaka", "Dhaka Division")]))
+                except Exception:
+                    _c, _st = "Dhaka", "Dhaka Division"
+                devs[k]["area_city"] = _c
+                devs[k]["area_state"] = _st
+                devs[k]["field92"] = random.randint(5000, 9000)
+                storage.kv_set("devices", devs)
             if not devs[k].get("client_ip"):
                 devs[k]["client_ip"] = random.choice([
                     f"103.{random.randint(4,15)}.{random.randint(0,255)}.{random.randint(1,254)}",
@@ -1104,6 +1124,9 @@ def _get_device_for_uid(uid: str) -> dict:
             "model": "Xiaomi POCO X3",
             "gpu_renderer": "Adreno (TM) 618",
             "system_software": "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)",
+            "area_city": "Dhaka",
+            "area_state": "Dhaka Division",
+            "field92": random.randint(5000, 9000),
         }
         devs[k] = nd
         if len(devs) > 2500:
@@ -1660,10 +1683,25 @@ def _create_clan_payload(clan_id: str) -> Optional[bytes]:
 
 
 
+def _sticky_proxy_for_uid(uid) -> Optional[str]:
+    """Same account always egresses via the same proxy (real users do not
+    hop IPs between logins; IP hopping trips Garena protection)."""
+    try:
+        from guest_generator import get_proxies_text as _gpt
+        proxies = [ln.strip() for ln in (_gpt() or "").splitlines() if ln.strip()]
+    except Exception:
+        proxies = []
+    if not proxies:
+        return None
+    import hashlib as _hl
+    idx = int(_hl.sha256(str(uid).encode()).hexdigest()[:8], 16) % len(proxies)
+    return proxies[idx]
+
+
 def _sync_refresh_jwt(uid: str, password: str, reg: str):
     """Sync re-login via the generator's proven requests path.
     Returns (jwt, server_url, server_time, account_id, release_v, game_version) or None."""
-    chosen_proxy = _pick_egress_proxy()
+    chosen_proxy = _sticky_proxy_for_uid(uid)
     sess = _build_session(proxy_url=chosen_proxy)
     api = GarenaClient(sess, proxy_url=chosen_proxy)
     try:
@@ -1685,6 +1723,15 @@ def _sync_refresh_jwt(uid: str, password: str, reg: str):
             "system_software": dev.get("system_software", "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)"),
             "gpu_renderer": dev.get("gpu_renderer", "Adreno (TM) 618"),
             "gpu_version": dev.get("gpu_version", ""),
+            "area_city": dev.get("area_city"),
+            "area_state": dev.get("area_state"),
+            "field92": dev.get("field92"),
+            "fp57": dev.get("fp57"),
+            "fp94": dev.get("fp94"),
+            "fp74": dev.get("fp74"),
+            "fp104": dev.get("fp104"),
+            "fp_screen": dev.get("fp_screen"),
+            "fp_mem": dev.get("fp_mem"),
         }
         res_json = None
         for _att in range(3):
@@ -1726,7 +1773,7 @@ def _sync_full_login(uid: str, password: str, reg: str):
     """Full worker login via the generator's proven requests path
     (grant -> MajorLogin -> GetLoginData). Returns an account_data dict
     compatible with process_account_uid_pass, or None."""
-    chosen_proxy = _pick_egress_proxy()
+    chosen_proxy = _sticky_proxy_for_uid(uid)
     sess = _build_session(proxy_url=chosen_proxy)
     api = GarenaClient(sess, proxy_url=chosen_proxy)
     try:
@@ -1748,6 +1795,15 @@ def _sync_full_login(uid: str, password: str, reg: str):
             "system_software": dev.get("system_software", "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)"),
             "gpu_renderer": dev.get("gpu_renderer", "Adreno (TM) 618"),
             "gpu_version": dev.get("gpu_version", ""),
+            "area_city": dev.get("area_city"),
+            "area_state": dev.get("area_state"),
+            "field92": dev.get("field92"),
+            "fp57": dev.get("fp57"),
+            "fp94": dev.get("fp94"),
+            "fp74": dev.get("fp74"),
+            "fp104": dev.get("fp104"),
+            "fp_screen": dev.get("fp_screen"),
+            "fp_mem": dev.get("fp_mem"),
         }
         res_json = None
         login_payload = b""
@@ -5629,8 +5685,9 @@ async def _pool_refill_loop():
                 if acc:
                     total = pool_add([acc], region)
                     bot_state.log(f"[POOL] +1 ready account ({region}) — pool {pool_count(region)}/{POOL_TARGET}", "info")
-                # Slow drip on direct IP; faster when proxies spread the load.
-                await asyncio.sleep(3 if get_proxy_count() > 0 else 20)
+                # Slow drip: rapid guest registrations trip Garena's
+                # protection system. Jittered, slower on direct IP.
+                await asyncio.sleep(random.uniform(6, 12) if get_proxy_count() > 0 else random.uniform(35, 60))
                 break
             if not did_work:
                 await asyncio.sleep(30)

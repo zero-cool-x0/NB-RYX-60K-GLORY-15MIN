@@ -73,9 +73,6 @@ import infoClan_pb2
 from message_ids import MESSAGE_ID_TO_NAME
 from guest_generator import (
     AccountGenerator,
-    GarenaClient,
-    _build_session,
-    _pick_egress_proxy,
     Config as GenConfig,
     POOL_TARGET,
     build_login_and_data_payloads,
@@ -85,8 +82,6 @@ from guest_generator import (
     get_cooldown_status,
     get_proxies_text,
     get_proxy_count,
-    is_banned,
-    mark_banned,
     pool_add,
     pool_count,
     pool_status,
@@ -179,8 +174,8 @@ TEAM_FINAL_WAIT = 0.1
 TEAM_READY_DELAY = 0.1
 
 # AES & Keystreams
-AES_KEY = bytes([89, 103, 38, 116, 99, 37, 68, 69, 117, 104, 54, 37, 90, 99, 94, 56])
-AES_IV = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
+AES_KEY = b"4>!?DMF*4U+:T$.4"
+AES_IV = b"tru1*eN!tIC.b}j~"
 KEYSTREAM = bytes([
     0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37, 0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37,
     0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30, 0x31, 0x37, 0x30, 0x30, 0x30, 0x30, 0x30, 0x32, 0x30
@@ -214,8 +209,6 @@ def _normalize_server_url(url: Optional[str], region: str = "BD") -> str:
     if reg == "IND":
         if not u or "client.ind.freefiremobile.com" in u or "ppmainecoonghj.com" in u:
             return "https://clientbp.freefireind.in"
-    if u and not u.startswith(("http://", "https://")):
-        u = "https://" + u
     return u or _default_client_url(reg)
 
 
@@ -1085,26 +1078,6 @@ def _get_device_for_uid(uid: str) -> dict:
         devs = d if isinstance(d, dict) else {}
         k = str(uid)
         if k in devs and isinstance(devs[k], dict) and devs[k].get("unique_device_id"):
-            if not devs[k].get("fp57"):
-                import base64 as _b64
-                devs[k]["fp57"] = uuid.uuid4().hex
-                devs[k]["fp94"] = _b64.b64encode(os.urandom(75)).decode()
-                _chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-                devs[k]["fp74"] = "".join(random.choice(_chars) for _ in range(22))
-                devs[k]["fp104"] = random.randint(18000, 32000)
-                devs[k]["fp_screen"] = list(random.choice([(2400, 1080), (2340, 1080), (2408, 1080), (2200, 1080), (1600, 720), (1666, 750)]))
-                devs[k]["fp_mem"] = [random.randint(90000, 115000), random.randint(85000, 105000), random.randint(2000, 3200), random.randint(500, 900)]
-                storage.kv_set("devices", devs)
-            if not devs[k].get("area_city"):
-                try:
-                    from guest_generator import REGIONAL_AREAS as _RA
-                    _c, _st = random.choice(_RA.get("BD", [("Dhaka", "Dhaka Division")]))
-                except Exception:
-                    _c, _st = "Dhaka", "Dhaka Division"
-                devs[k]["area_city"] = _c
-                devs[k]["area_state"] = _st
-                devs[k]["field92"] = random.randint(5000, 9000)
-                storage.kv_set("devices", devs)
             if not devs[k].get("client_ip"):
                 devs[k]["client_ip"] = random.choice([
                     f"103.{random.randint(4,15)}.{random.randint(0,255)}.{random.randint(1,254)}",
@@ -1120,13 +1093,10 @@ def _get_device_for_uid(uid: str) -> dict:
                 f"202.{random.randint(134,140)}.{random.randint(0,255)}.{random.randint(1,254)}",
                 f"110.{random.randint(232,235)}.{random.randint(0,255)}.{random.randint(1,254)}",
             ]),
-            "brand": "Xiaomi",
-            "model": "Xiaomi POCO X3",
-            "gpu_renderer": "Adreno (TM) 618",
-            "system_software": "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)",
-            "area_city": "Dhaka",
-            "area_state": "Dhaka Division",
-            "field92": random.randint(5000, 9000),
+            "brand": "samsung",
+            "model": "samsung SM-E135F",
+            "gpu_renderer": "Mali-G52",
+            "system_software": "Android OS 14 / API-34 (UP1A.231005.007/E135FXXSEEZE2)",
         }
         devs[k] = nd
         if len(devs) > 2500:
@@ -1149,9 +1119,9 @@ def _get_app_http_client() -> httpx.AsyncClient:
         lim = httpx.Limits(max_connections=80, max_keepalive_connections=25)
         try:
             tr = httpx.AsyncHTTPTransport(verify=False, local_address="0.0.0.0", retries=1)
-            _APP_HTTP_CLIENT = httpx.AsyncClient(timeout=8.0, verify=False, limits=lim, transport=tr)
+            _APP_HTTP_CLIENT = httpx.AsyncClient(timeout=8.0, verify=False, limits=lim, transport=tr, trust_env=False)
         except Exception:
-            _APP_HTTP_CLIENT = httpx.AsyncClient(timeout=8.0, verify=False, limits=lim)
+            _APP_HTTP_CLIENT = httpx.AsyncClient(timeout=8.0, verify=False, limits=lim, trust_env=False)
     return _APP_HTTP_CLIENT
 
 
@@ -1541,7 +1511,7 @@ def _REI_br_prefix(region="BD") -> str:
 
 def REI_create_team(key: bytes, iv: bytes, game_version: Optional[str] = None, region="BD") -> bytes:
     reg = str(region or "BD").upper()
-    gv = str(game_version or GenConfig.GAME_VERSION or "1.134.21")
+    gv = str(game_version or GenConfig.GAME_VERSION or "1.135.3")
     fields = {
         1: 1,
         2: {
@@ -1569,7 +1539,7 @@ def REI_create_team(key: bytes, iv: bytes, game_version: Optional[str] = None, r
 
 def REI_join_match(account_id: int, group_id: str, key: bytes, iv: bytes, region="BD", game_version: Optional[str] = None) -> bytes:
     reg = str(region or "BD").upper()
-    gv = str(game_version or GenConfig.GAME_VERSION or "1.134.21")
+    gv = str(game_version or GenConfig.GAME_VERSION or "1.135.3")
     fields = {
         1: 4,
         2: {
@@ -1682,316 +1652,6 @@ def _create_clan_payload(clan_id: str) -> Optional[bytes]:
         return None
 
 
-
-def _sticky_proxy_for_uid(uid) -> Optional[str]:
-    """Same account always egresses via the same proxy (real users do not
-    hop IPs between logins; IP hopping trips Garena protection)."""
-    try:
-        from guest_generator import get_proxies_text as _gpt
-        proxies = [ln.strip() for ln in (_gpt() or "").splitlines() if ln.strip()]
-    except Exception:
-        proxies = []
-    if not proxies:
-        return None
-    import hashlib as _hl
-    idx = int(_hl.sha256(str(uid).encode()).hexdigest()[:8], 16) % len(proxies)
-    return proxies[idx]
-
-
-def _sync_refresh_jwt(uid: str, password: str, reg: str):
-    """Sync re-login via the generator's proven requests path.
-    Returns (jwt, server_url, server_time, account_id, release_v, game_version) or None."""
-    chosen_proxy = _sticky_proxy_for_uid(uid)
-    sess = _build_session(proxy_url=chosen_proxy)
-    api = GarenaClient(sess, proxy_url=chosen_proxy)
-    try:
-        release_v, game_version, login_url, gop_url, app_version = fetch_version_config(reg, sess)
-        lang = GenConfig.REGION_LANG.get(reg, "en") if hasattr(GenConfig, "REGION_LANG") else "en"
-        tok = api.grant_token(uid, password, gop_url, app_version,
-                              release_version=release_v, game_version=game_version, lang=lang, region=reg)
-        if not tok:
-            _le = str(getattr(api, "last_error", "") or "").lower()
-            if any(w in _le for w in ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted", "403")):
-                return "BANNED"
-            return None
-        open_id = tok["open_id"]
-        access_token = tok["access_token"]
-        platform = tok.get("platform", 4)
-        dev = _get_device_for_uid(uid)
-        dev_prof = {
-            "model": dev.get("model", "Xiaomi POCO X3"),
-            "system_software": dev.get("system_software", "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)"),
-            "gpu_renderer": dev.get("gpu_renderer", "Adreno (TM) 618"),
-            "gpu_version": dev.get("gpu_version", ""),
-            "area_city": dev.get("area_city"),
-            "area_state": dev.get("area_state"),
-            "field92": dev.get("field92"),
-            "fp57": dev.get("fp57"),
-            "fp94": dev.get("fp94"),
-            "fp74": dev.get("fp74"),
-            "fp104": dev.get("fp104"),
-            "fp_screen": dev.get("fp_screen"),
-            "fp_mem": dev.get("fp_mem"),
-        }
-        res_json = None
-        for _att in range(3):
-            mp, _lp = build_login_and_data_payloads(
-                access_token, open_id, platform, game_version, lang, reg,
-                dev.get("client_ip"), device_id=dev.get("unique_device_id"), device_profile=dev_prof,
-            )
-            res_json = api.major_login(mp, login_url, release_v)
-            if res_json and (("8" in res_json) or (8 in res_json)):
-                break
-            time.sleep(0.25)
-        if not res_json:
-            _le = str(getattr(api, "last_error", "") or "").lower()
-            if any(w in _le for w in ("ban", "blocked", "suspend", "http 400", "http 403")):
-                return "BANNED"
-            return None
-
-        def _gd(rj, k):
-            v = rj.get(str(k))
-            if isinstance(v, dict) and "data" in v:
-                return v["data"]
-            if k in rj and not isinstance(rj[k], dict):
-                return rj[k]
-            return None
-
-        jwt_token = _gd(res_json, 8)
-        if not jwt_token:
-            return None
-        return (jwt_token, _gd(res_json, 10), _gd(res_json, 21), _gd(res_json, 1), release_v, game_version)
-    finally:
-        try:
-            sess.close()
-        except Exception:
-            pass
-
-
-
-def _sync_full_login(uid: str, password: str, reg: str):
-    """Full worker login via the generator's proven requests path
-    (grant -> MajorLogin -> GetLoginData). Returns an account_data dict
-    compatible with process_account_uid_pass, or None."""
-    chosen_proxy = _sticky_proxy_for_uid(uid)
-    sess = _build_session(proxy_url=chosen_proxy)
-    api = GarenaClient(sess, proxy_url=chosen_proxy)
-    try:
-        release_v, game_version, login_url, gop_url, app_version = fetch_version_config(reg, sess)
-        lang = GenConfig.REGION_LANG.get(reg, "en") if hasattr(GenConfig, "REGION_LANG") else "en"
-        tok = api.grant_token(uid, password, gop_url, app_version,
-                              release_version=release_v, game_version=game_version, lang=lang, region=reg)
-        if not tok:
-            _le = str(getattr(api, "last_error", "") or "").lower()
-            if any(w in _le for w in ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted", "403")):
-                return "BANNED"
-            return None
-        open_id = tok["open_id"]
-        access_token = tok["access_token"]
-        platform = tok.get("platform", 4)
-        dev = _get_device_for_uid(uid)
-        dev_prof = {
-            "model": dev.get("model", "Xiaomi POCO X3"),
-            "system_software": dev.get("system_software", "Android OS 10 / API-29 (QQ3A.200805.001/135998ea76)"),
-            "gpu_renderer": dev.get("gpu_renderer", "Adreno (TM) 618"),
-            "gpu_version": dev.get("gpu_version", ""),
-            "area_city": dev.get("area_city"),
-            "area_state": dev.get("area_state"),
-            "field92": dev.get("field92"),
-            "fp57": dev.get("fp57"),
-            "fp94": dev.get("fp94"),
-            "fp74": dev.get("fp74"),
-            "fp104": dev.get("fp104"),
-            "fp_screen": dev.get("fp_screen"),
-            "fp_mem": dev.get("fp_mem"),
-        }
-        res_json = None
-        login_payload = b""
-        for _att in range(3):
-            mp, lp = build_login_and_data_payloads(
-                access_token, open_id, platform, game_version, lang, reg,
-                dev.get("client_ip"), device_id=dev.get("unique_device_id"), device_profile=dev_prof,
-            )
-            res_json = api.major_login(mp, login_url, release_v)
-            if res_json and (("8" in res_json) or (8 in res_json)):
-                login_payload = lp
-                break
-            time.sleep(0.25)
-        if not res_json:
-            _le = str(getattr(api, "last_error", "") or "").lower()
-            if any(w in _le for w in ("ban", "blocked", "suspend", "http 400", "http 403")):
-                return "BANNED"
-            return None
-
-        def _gd(rj, k):
-            v = rj.get(str(k))
-            if isinstance(v, dict) and "data" in v:
-                return v["data"]
-            if k in rj and not isinstance(rj[k], dict):
-                return rj[k]
-            return None
-
-        jwt_token = _gd(res_json, 8)
-        server_url_raw = _gd(res_json, 10)
-        account_id = _gd(res_json, 1)
-        if not jwt_token:
-            return None
-        if not server_url_raw:
-            api.choose_region(reg, jwt_token, login_url, release_v)
-            for _att2 in range(3):
-                mp2, lp2 = build_login_and_data_payloads(
-                    access_token, open_id, platform, game_version, lang, reg,
-                    dev.get("client_ip"), device_id=dev.get("unique_device_id"), device_profile=dev_prof,
-                )
-                res2 = api.major_login(mp2, login_url, release_v)
-                if res2 and (("10" in res2) or (10 in res2)):
-                    res_json = res2
-                    login_payload = lp2
-                    jwt_token = _gd(res_json, 8) or jwt_token
-                    server_url_raw = _gd(res_json, 10)
-                    account_id = _gd(res_json, 1) or account_id
-                    break
-                time.sleep(0.25)
-        if not server_url_raw:
-            return None
-
-        server_time = _gd(res_json, 21)
-        aes_ak = _gd(res_json, 22)
-        iv_i = _gd(res_json, 23)
-        if "__RAW_HEX__" in res_json and "__OFFSET__" in res_json:
-            try:
-                _raw = bytes.fromhex(res_json["__RAW_HEX__"])[int(res_json["__OFFSET__"]):]
-                _off = 0
-                _rf = {}
-                while _off < len(_raw):
-                    _tag, _off = decode_varint(_raw, _off)
-                    if _tag is None:
-                        break
-                    _fn, _wt = _tag >> 3, _tag & 7
-                    if _wt == 0:
-                        _, _off = decode_varint(_raw, _off)
-                    elif _wt == 2:
-                        _ln, _off = decode_varint(_raw, _off)
-                        if _ln is None or _off + _ln > len(_raw):
-                            break
-                        _rf[_fn] = _raw[_off:_off + _ln]
-                        _off += _ln
-                    elif _wt == 1:
-                        _off += 8
-                    elif _wt == 5:
-                        _off += 4
-                    else:
-                        break
-                if isinstance(_rf.get(22), (bytes, bytearray)) and len(_rf[22]) == 16:
-                    aes_ak = _rf[22]
-                if isinstance(_rf.get(23), (bytes, bytearray)) and len(_rf[23]) == 16:
-                    iv_i = _rf[23]
-            except Exception:
-                pass
-
-        def _to_bytes(v, default):
-            if isinstance(v, (bytes, bytearray)) and len(v) == 16:
-                return bytes(v)
-            if isinstance(v, str) and len(v) == 16:
-                return v.encode("latin1")
-            return default
-
-        level = 2
-        exp = 48
-        likes = 0
-        nickname = f"ɴʙʀʏx{str(uid)[-4:]}"
-        func_addrs = "" if reg == "IND" else "202.81.106.94:39699"
-        info_addrs = "" if reg == "IND" else "202.81.106.13:39801"
-        try:
-            ld_data = api.get_login_data(login_payload, jwt_token, server_url_raw, release_v, retries=3)
-            if ld_data:
-                def _gf(f, d=None):
-                    v = ld_data.get(str(f), {}).get("data") if isinstance(ld_data.get(str(f)), dict) else ld_data.get(str(f))
-                    return v if v is not None else d
-                level = int(_gf(6, 2) or 2)
-                exp = int(_gf(7, 48) or 48)
-                likes = int(_gf(8, 0) or 0)
-                nickname = _gf(4, nickname) or nickname
-                func_addrs = _gf(14, func_addrs) or func_addrs
-                info_addrs = _gf(32, info_addrs) or info_addrs
-                if _gf(1):
-                    account_id = _gf(1)
-        except Exception:
-            pass
-
-        return {
-            "uid": str(uid),
-            "password": password,
-            "account_id": str(account_id or uid),
-            "nickname": nickname,
-            "region": reg,
-            "level": level,
-            "exp": exp,
-            "likes": likes,
-            "token": jwt_token,
-            "server_url": _normalize_server_url(server_url_raw, reg),
-            "functional_addrs": func_addrs,
-            "informational_addrs": info_addrs,
-            "access_token": access_token,
-            "release_version": release_v,
-            "client_version": game_version,
-            "aes_ak": _to_bytes(aes_ak, AES_KEY),
-            "iv_i": _to_bytes(iv_i, AES_IV),
-            "server_time": int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time()),
-            "login_at": time.time(),
-        }
-    finally:
-        try:
-            sess.close()
-        except Exception:
-            pass
-
-
-async def _refresh_jwt_for_join(a: dict, region: str = "BD", force: bool = False) -> bool:
-    """Garena JWTs expire after ~8 hours. Pool accounts can sit for days, so
-    their stored token is usually dead by launch time and the guild join
-    silently fails (bots matchmake but never appear in the guild). Re-login
-    with uid+password to get a fresh JWT before joining. Returns True when
-    the account dict now holds a usable token."""
-    try:
-        tok = a.get("jwt_token") or a.get("token") or ""
-        cached_at = a.get("pooled_at") or a.get("cached_at") or 0
-        fresh, _ = _jwt_is_fresh(tok, server_time=a.get("server_time"), cached_at=cached_at)
-        if tok and fresh and cached_at and not force:
-            return True
-        uid = str(a.get("uid") or "")
-        password = str(a.get("password") or "")
-        if not uid or not password:
-            return bool(tok)
-        reg = str(region or a.get("region") or "BD").upper()
-        loop = asyncio.get_running_loop()
-        out = await loop.run_in_executor(None, _sync_refresh_jwt, uid, password, reg)
-        if out == "BANNED":
-            a["banned"] = True
-            mark_banned(uid)
-            bot_state.log(f"[BANNED] UID {uid} is banned by Garena — removed from pool/rotation", "error")
-            return False
-        if not out:
-            return bool(tok)
-        jwt_token, server_url_raw, server_time, account_id, release_v, game_version = out
-        a["jwt_token"] = jwt_token
-        a["token"] = jwt_token
-        if server_url_raw:
-            a["server_url"] = _normalize_server_url(server_url_raw, reg)
-        if server_time and str(server_time).isdigit():
-            a["server_time"] = int(server_time)
-        if account_id:
-            a["account_id"] = str(account_id)
-        a["release_version"] = release_v
-        a["client_version"] = game_version
-        a["cached_at"] = time.time()
-        bot_state.log(f"[CLAN] Refreshed expired JWT for UID {uid} before guild join", "info")
-        return True
-    except Exception as e:
-        bot_state.log(f"[CLAN] JWT refresh failed for UID {a.get('uid')}: {e}", "warning")
-        return bool(a.get("jwt_token") or a.get("token"))
-
-
 async def join_clan(jwt_token: str, clan_id: str, region: str = "BD",
                     server_url: Optional[str] = None, release_version: Optional[str] = None) -> Tuple[bool, str]:
     try:
@@ -2006,12 +1666,15 @@ async def join_clan(jwt_token: str, clan_id: str, region: str = "BD",
         base_url = _normalize_server_url(server_url, region)
         hdrs = {
             "Expect": "100-continue",
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
             "Authorization": f"Bearer {jwt_token}",
             "X-Unity-Version": "2018.4.12f1",
             "X-GA": "v1 1",
-            "ReleaseVersion": str(rel_ver or GenConfig.RELEASE_VER),
-            "Content-Type": "application/octet-stream",
-            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 11; SM-A305F)",
+            "X-GA-SV": str(int(time.time())),
+            "ReleaseVersion": _rel_norm(rel_ver),
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "Host": base_url.replace("https://", "").replace("http://", "").split("/")[0],
             "Connection": "Keep-Alive",
         }
@@ -2124,7 +1787,7 @@ async def build_match_startup_packets(token: str, udp_key: str, match_code: Any,
                                       block_val: Any, server_ip="", region="BD",
                                       client_version: Optional[str] = None, access_token="") -> Tuple[str, str]:
     token = token.strip()
-    cv = str(client_version or GenConfig.GAME_VERSION or "1.134.21")
+    cv = str(client_version or GenConfig.GAME_VERSION or "1.135.3")
     key_bytes = bytes.fromhex(udp_key)
     code_digits = [int(ch) for ch in str(match_code).strip() if ch.isdigit()] or [3, 0, 1, 4, 2]
     thunder_jwt = token[:660] if len(token) > 660 else token
@@ -2143,7 +1806,7 @@ async def build_match_startup_packets(token: str, udp_key: str, match_code: Any,
     mid = bytes.fromhex("0000000001000102030101") + await has_ssan_zig(len(reg)) + reg.encode()
     mid += bytes.fromhex("0001030001000004")
     mid += await has_ssan_zig(len(cv)) + cv.encode()
-    mid += await has_ssan_zig(len("2019121229")) + b"2019121229"
+    mid += await has_ssan_zig(len(GenConfig.GAME_VERSION_CODE)) + GenConfig.GAME_VERSION_CODE.encode()
     mid += csoversea_block
     clean_ip = server_ip.split(":")[0] if server_ip else "0.0.0.0"
     mid += await has_ssan_zig(len(clean_ip)) + clean_ip.encode()
@@ -2278,6 +1941,13 @@ async def play_game(server_ip_port: str, thunder: str, sharma: str, udp_key: str
 _VER_CACHE: Dict[str, Tuple[str, str, str, float]] = {}
 
 
+def _rel_norm(release_version: Optional[str]) -> str:
+    rv = str(release_version or GenConfig.RELEASE_VER).strip() or GenConfig.RELEASE_VER
+    if rv == "OB55":
+        rv = "OB56"
+    return rv
+
+
 async def _get_version_config_cached(region: str = "BD") -> Tuple[str, str, str]:
     reg = str(region or "BD").upper()
     cached = _VER_CACHE.get(reg)
@@ -2331,8 +2001,9 @@ async def get_payload(access_token: str, open_id: str, platform: Any, version: s
                       lang_code="en", region="BD", uid_hint: Optional[str] = None) -> Tuple[bytes, bytes]:
     dev = _get_device_for_uid(str(uid_hint or open_id))
     return build_login_and_data_payloads(
-        access_token, open_id, platform, version, lang_code=lang_code, region=region,
-        client_ip=dev.get("client_ip"), device_id=dev.get("unique_device_id")
+        access_token, open_id, platform, GenConfig.GAME_VERSION, lang_code=lang_code, region=region,
+        client_ip=dev.get("client_ip"), device_id=dev.get("unique_device_id"),
+        client_version_code=GenConfig.GAME_VERSION_CODE
     )
 
 
@@ -2343,9 +2014,8 @@ async def gl_major_login(payload: bytes, login_url: str, release_version: str) -
         "Host": host,
         "Accept": "*/*",
         "Accept-Encoding": "deflate, gzip",
-        "Authorization": "Bearer ",
         "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": release_version,
+        "ReleaseVersion": _rel_norm(release_version),
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "X-GA": "v1 1",
         "X-GA-SV": str(int(time.time())),
@@ -2406,7 +2076,7 @@ async def gl_get_login_data(payload: bytes, jwt_token: str, server_url: str, rel
         "Accept-Encoding": "deflate, gzip",
         "Authorization": f"Bearer {jwt_token}",
         "Content-Type": "application/x-www-form-urlencoded",
-        "ReleaseVersion": release_version,
+        "ReleaseVersion": _rel_norm(release_version),
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "X-GA": "v1 1",
         "X-GA-SV": str(int(time.time())),
@@ -2432,17 +2102,7 @@ async def gl_get_login_data(payload: bytes, jwt_token: str, server_url: str, rel
 async def process_account_uid_pass(uid: str, password: str, region_override: Optional[str] = None) -> Optional[Any]:
     cached = cache_get(str(uid))
     if cached and cached.get("functional_addrs"):
-        # Garena JWTs die after ~8h. A cached entry can outlive its token
-        # (cache TTL vs token expiry), and a dead token makes the worker's
-        # game-server login fail forever -> bot sits OFFLINE in the guild.
-        _fresh, _ = _jwt_is_fresh(
-            cached.get("token") or "",
-            server_time=cached.get("server_time"),
-            cached_at=cached.get("cached_at") or cached.get("timestamp"),
-        )
-        if _fresh:
-            return cached
-        bot_state.log(f"[AUTH] Cached JWT expired for {uid} — doing a fresh login", "info")
+        return cached
 
     region = (region_override or "BD").upper()
     release_v, app_version, login_url = await _get_version_config_cached(region)
@@ -2454,12 +2114,7 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                     acc_list = json.load(f)
                     if isinstance(acc_list, list):
                         for acc in acc_list:
-                            _acc_fresh, _ = _jwt_is_fresh(
-                                acc.get("jwt_token") or "",
-                                server_time=acc.get("server_time"),
-                                cached_at=acc.get("pooled_at") or acc.get("cached_at") or 0,
-                            )
-                            if str(acc.get("uid")) == str(uid) and acc.get("jwt_token") and acc.get("functional_addrs") and _acc_fresh:
+                            if str(acc.get("uid")) == str(uid) and acc.get("jwt_token") and acc.get("functional_addrs"):
                                 ak = acc.get("aes_ak")
                                 if isinstance(ak, str) and ak:
                                     try:
@@ -2495,27 +2150,11 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                                     "aes_ak": ak,
                                     "iv_i": iv,
                                     "server_time": int(acc.get("server_time") or time.time()),
-                                    "login_at": float(acc.get("pooled_at") or acc.get("cached_at") or 0),
                                 }
                                 cache_set(str(uid), account_data)
                                 return account_data
             except Exception:
                 pass
-
-    # Preferred: full login through the generator's requests path (the same
-    # stack account generation uses). Falls back to the legacy path below.
-    try:
-        _loop = asyncio.get_running_loop()
-        _ad = await _loop.run_in_executor(None, _sync_full_login, str(uid), password, region)
-        if _ad == "BANNED":
-            mark_banned(str(uid))
-            return "BANNED"
-        if _ad and _ad.get("token"):
-            if _ad.get("functional_addrs"):
-                cache_set(str(uid), _ad)
-            return _ad
-    except Exception as _e:
-        bot_state.log(f"[AUTH] Sync login failed for {uid}: {_e} — trying legacy login", "warning")
 
     _BAN_CODES = {1013, 1014, 1015, 10013, 10014, 10015, 4026531857}
     _BAN_WORDS = ("ban", "suspend", "frozen", "freeze", "terminated", "blocked", "disabled", "restricted")
@@ -2526,13 +2165,14 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
         cli = _get_app_http_client()
         lang = REGION_LANG.get(region, "en")
 
-        # Try modern v2 JSON token:grant first, then fallback to legacy form endpoint
+        # v2 JSON token:grant (OB56 flow)
         hdrs_v2 = {
+            "Host": "100067.connect.garena.com",
             "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": f"GarenaMSDK/4.0.44(Xiaomi POCO X3;Android 12;{lang};{region};app {app_version} {GenConfig.GAME_VERSION_CODE};)",
-            "X-GA-SV": str(int(time.time())),
-            "ReleaseVersion": str(release_v or GenConfig.RELEASE_VER),
+            "Accept-Encoding": "gzip",
+            "Connection": "Keep-Alive",
+            "Content-Type": "application/json; charset=utf-8",
+            "User-Agent": f"GarenaMSDK/4.0.44(samsung SM-E135F;Android 14;{lang};{region};app {GenConfig.GAME_VERSION} {GenConfig.GAME_VERSION_CODE};)",
         }
         grant_v2 = {
             "uid": int(uid) if str(uid).isdigit() else str(uid),
@@ -2542,23 +2182,10 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
             "client_type": 2,
             "response_type": "token",
         }
-        hdrs_grant = {
-            "Host": "100067.connect.garena.com",
-            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 12; SM-G998B Build/SP1A.210812.016)",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Connection": "close",
-        }
-        grant_data = {
-            "uid": str(uid),
-            "password": password,
-            "response_type": "token",
-            "client_type": "2",
-            "client_secret": HEX_KEY,
-            "client_id": "100067",
-        }
         for attempt in range(4):
             resp = await cli.post("https://100067.connect.garena.com/api/v2/oauth/guest/token:grant", headers=hdrs_v2, json=grant_v2)
+            if resp.status_code == 403:
+                return "BANNED"
             if resp.status_code == 200:
                 rj = resp.json()
                 data_obj = rj.get("data") or rj
@@ -2567,32 +2194,23 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
                 platform = data_obj.get("platform", 4)
                 if open_id and access_token:
                     break
-            resp2 = await cli.post("https://100067.connect.garena.com/oauth/guest/token/grant", headers=hdrs_grant, data=grant_data)
-            if resp2.status_code == 403 or resp.status_code == 403:
-                return "BANNED"
-            if resp2.status_code == 200:
-                rj = resp2.json()
-                open_id = rj.get("open_id")
-                access_token = rj.get("access_token")
-                platform = rj.get("platform", 4)
-                if open_id and access_token:
-                    break
                 ec = rj.get("error_code") or rj.get("code") or rj.get("errno")
                 em = str(rj.get("error_message") or rj.get("msg") or "").lower()
                 if (ec in _BAN_CODES) or any(w in em for w in _BAN_WORDS):
                     return "BANNED"
-            if resp.status_code == 429 or resp2.status_code == 429:
-                await asyncio.sleep(1.5 * (attempt + 1))
+            if resp.status_code == 429:
+                await asyncio.sleep(3.0 * (attempt + 1))
                 continue
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3 * (attempt + 1))
 
         if not (open_id and access_token):
             return None
 
         dev = _get_device_for_uid(str(uid))
         major_payload, login_payload = build_login_and_data_payloads(
-            access_token, open_id, platform, app_version, region=region,
-            client_ip=dev.get("client_ip"), device_id=dev.get("unique_device_id")
+            access_token, open_id, platform, GenConfig.GAME_VERSION, region=region,
+            client_ip=dev.get("client_ip"), device_id=dev.get("unique_device_id"),
+            client_version_code=GenConfig.GAME_VERSION_CODE
         )
         res_json = await gl_major_login(major_payload, login_url, release_v)
         if res_json == "BANNED":
@@ -2655,7 +2273,6 @@ async def process_account_uid_pass(uid: str, password: str, region_override: Opt
             "aes_ak": aes_ak,
             "iv_i": iv_i,
             "server_time": int(server_time) if (server_time and str(server_time).isdigit()) else int(time.time()),
-            "login_at": time.time(),
         }
 
         if func_addrs:
@@ -2681,7 +2298,7 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
     uid_str = str(account_data["uid"])
     account_id = str(account_data.get("account_id") or uid_str)
     region = (region_override or account_data.get("region") or "BD").upper()
-    client_ver = str(account_data.get("client_version") or GenConfig.GAME_VERSION or "1.134.21")
+    client_ver = str(account_data.get("client_version") or GenConfig.GAME_VERSION or "1.135.3")
 
     bot_state.register_account(
         uid=uid_str,
@@ -2800,17 +2417,10 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
         bot_state.register_writer(uid_str, writer)
         optimize_tcp_socket(writer.get_extra_info("socket"))
 
-        _st_base = int(account_data.get("server_time") or time.time())
-        _login_at = float(account_data.get("login_at") or 0)
-        # The startup packet carries Garena server time. A cached login can be
-        # hours old; sending its stale timestamp makes the game server drop
-        # the connection immediately (bot shows OFFLINE). Advance it by the
-        # wall-clock time elapsed since login.
-        _eff_server_time = _st_base + max(0, int(time.time() - _login_at)) if _login_at else _st_base
         tcp_online = await build_tcp_startup_packet(
             account_id=account_id,
             token=account_data.get("token") or "",
-            server_time=_eff_server_time,
+            server_time=account_data.get("server_time") or int(time.time()),
             key=key,
             iv=iv,
             region=region,
@@ -2976,92 +2586,6 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
             team_state["peers"].pop(uid_str, None)
 
 
-
-async def _replace_banned_bot(group_id: str, old_uid: str):
-    """Swap a Garena-banned team bot for a fresh account: generate (joins the
-    clan inside create_one), update the team file, start its worker."""
-    try:
-        with _DATA_LOCK:
-            data = storage.kv_get(f"team:{group_id}")
-        if not isinstance(data, dict):
-            return
-        clan_id = str(data.get("clan_id") or "")
-        region = str(data.get("region") or "BD").upper()
-        if not clan_id.isdigit():
-            return
-        # Prefer a pooled account; fall back to fresh generation.
-        new_acc = None
-        try:
-            pooled = pool_take(region, 1)
-        except Exception:
-            pooled = []
-        pooled = [a for a in pooled if not is_banned(a.get("uid"))]
-        if pooled:
-            cand = pooled[0]
-            if await _refresh_jwt_for_join(cand, region) and not cand.get("banned"):
-                ok_j, msg_j = await join_clan(
-                    cand.get("jwt_token") or cand.get("token") or "", clan_id,
-                    region=region, server_url=cand.get("server_url"),
-                    release_version=cand.get("release_version"),
-                )
-                cand["clan_joined"] = bool(ok_j)
-                cand["clan_join_msg"] = msg_j
-                new_acc = cand
-        if new_acc is None:
-            loop = asyncio.get_running_loop()
-            rec = await loop.run_in_executor(
-                None,
-                lambda: AccountGenerator.create_one(region=region, clan_id=clan_id, owner_username="__replace__"),
-            )
-            if rec and not is_banned(rec.get("uid")):
-                new_acc = rec
-        if not new_acc:
-            bot_state.log(f"[BANNED] Replacement bot for UID {old_uid} (Squad #{group_id}) not ready yet — pool refill will retry", "warning")
-            return
-        live_rel, live_cv, _ = await _get_version_config_cached(region)
-        team_entry = {
-            "uid": str(new_acc["uid"]),
-            "password": str(new_acc["password"]),
-            "account_id": str(new_acc.get("account_id", "")),
-            "nickname": str(new_acc.get("name") or new_acc.get("nickname") or ""),
-            "jwt_token": str(new_acc.get("jwt_token") or new_acc.get("token") or ""),
-            "server_url": _normalize_server_url(new_acc.get("server_url"), region),
-            "functional_addrs": str(new_acc.get("functional_addrs") or ""),
-            "informational_addrs": str(new_acc.get("informational_addrs") or ""),
-            "server_time": int(new_acc.get("server_time") or time.time()),
-            "release_version": str(new_acc.get("release_version") or live_rel),
-            "client_version": str(new_acc.get("client_version") or live_cv),
-            "clan_joined": bool(new_acc.get("clan_joined")),
-            "clan_join_msg": str(new_acc.get("clan_join_msg") or ""),
-            "aes_ak": new_acc.get("aes_ak", ""),
-            "iv_i": new_acc.get("iv_i", ""),
-        }
-        with _DATA_LOCK:
-            data = storage.kv_get(f"team:{group_id}")
-            if not isinstance(data, dict):
-                return
-            accs = data.get("accounts", [])
-            replaced = False
-            for i, a in enumerate(accs):
-                if str(a.get("uid")) == str(old_uid):
-                    accs[i] = team_entry
-                    replaced = True
-                    break
-            if not replaced:
-                accs.append(team_entry)
-            data["accounts"] = accs
-            storage.kv_set(f"team:{group_id}", data)
-            _invalidate_teams_memo()
-        task = asyncio.create_task(br_engine.account_loop_guest(
-            team_entry["uid"], team_entry["password"], region_override=region,
-            clan_override=clan_id, group_id=str(group_id),
-        ))
-        bot_state.account_workers[team_entry["uid"]] = task
-        bot_state.log(f"[BANNED] Replaced banned UID {old_uid} with fresh bot {team_entry['nickname']} (Squad #{group_id})", "success")
-    except Exception as e:
-        bot_state.log(f"[BANNED] Replacement failed for UID {old_uid}: {e}", "warning")
-
-
 async def account_loop_guest(uid: str, password: str, region_override: Optional[str] = None,
                              clan_override: Optional[str] = None, group_id: str = "default"):
     uid_str = str(uid)
@@ -3073,9 +2597,6 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
             if ad == "BANNED":
                 bot_state.update_status(uid_str, "ERROR")
                 bot_state.log(f"[BANNED] Account {uid_str} banned — stopping worker", "error")
-                mark_banned(uid_str)
-                if group_id and str(group_id) != "default":
-                    asyncio.create_task(_replace_banned_bot(str(group_id), uid_str))
                 break
             if not ad:
                 bot_state.log(f"Login failed for {uid_str}. Retrying in 2s...", "warning")
@@ -3292,54 +2813,6 @@ async def create_four_accounts(
 
         live_rel, live_cv, _ = await _get_version_config_cached(region)
 
-        # Pool accounts can sit for days; Garena JWTs expire after ~8h, so a
-        # stale token makes the guild join fail silently. Refresh first.
-        _need_refresh = [a for a in accounts if str(clan_id).strip().isdigit() and not a.get("clan_joined")]
-        if _need_refresh:
-            await asyncio.gather(
-                *[_refresh_jwt_for_join(a, region) for a in _need_refresh],
-                return_exceptions=True,
-            )
-
-        # Drop Garena-banned accounts (dead weight: they can never join or
-        # play) and top the squad back up from the pool / fresh generation.
-        _banned_now = [a for a in accounts if a.get("banned") or is_banned(a.get("uid"))]
-        if _banned_now:
-            accounts = [a for a in accounts if a not in _banned_now]
-            _prog(f"[BANNED] {len(_banned_now)} banned account bad diye notun bot ana hocche...")
-            _top_deadline = time.time() + 180
-            while len(accounts) < count and time.time() < _top_deadline:
-                try:
-                    _extra = pool_take(region, count - len(accounts))
-                except Exception:
-                    _extra = []
-                _extra = [a for a in _extra if not is_banned(a.get("uid"))]
-                if _extra:
-                    await asyncio.gather(
-                        *[_refresh_jwt_for_join(a, region) for a in _extra],
-                        return_exceptions=True,
-                    )
-                    _extra = [a for a in _extra if not a.get("banned")]
-                    accounts.extend(_extra)
-                    launch_meta["done"] = len(accounts)
-                    continue
-                try:
-                    _gen = await asyncio.wait_for(
-                        loop.run_in_executor(None, _gen_batch, count - len(accounts)),
-                        timeout=GENERATE_BATCH_TIMEOUT,
-                    )
-                except Exception:
-                    _gen = []
-                if _gen:
-                    accounts.extend(_gen)
-                    launch_meta["done"] = len(accounts)
-                else:
-                    await asyncio.sleep(6)
-            if not accounts:
-                launch_meta["error"] = "All accounts were banned by Garena and replacements could not be generated yet. No credits were deducted."
-                _prog(f"[ERR] {launch_meta['error']}")
-                return []
-
         # Retry join_clan for any account where initial join didn't report success
         join_tasks = []
         join_targets = []
@@ -3361,35 +2834,6 @@ async def create_four_accounts(
                         a_obj["clan_join_msg"] = jr[1]
             except Exception:
                 pass
-
-        # Join failures are usually a stale JWT (Garena 401): force a fresh
-        # login for the failures and retry the join once.
-        _join_failed = [a for a in accounts if str(clan_id).strip().isdigit() and not a.get("clan_joined") and not a.get("banned")]
-        if _join_failed:
-            await asyncio.gather(
-                *[_refresh_jwt_for_join(a, region, force=True) for a in _join_failed],
-                return_exceptions=True,
-            )
-            _retry = [a for a in _join_failed if not a.get("banned") and (a.get("jwt_token") or a.get("token"))]
-            if _retry:
-                try:
-                    _res2 = await asyncio.wait_for(
-                        asyncio.gather(
-                            *[join_clan(a.get("jwt_token") or a.get("token"), str(clan_id), region=region,
-                                        server_url=_normalize_server_url(a.get("server_url"), region),
-                                        release_version=a.get("release_version") or live_rel) for a in _retry],
-                            return_exceptions=True,
-                        ),
-                        timeout=8.0,
-                    )
-                    for a_obj, jr in zip(_retry, _res2):
-                        if isinstance(jr, tuple) and jr[0]:
-                            a_obj["clan_joined"] = True
-                            a_obj["clan_join_msg"] = jr[1]
-                        elif isinstance(jr, tuple):
-                            a_obj["clan_join_msg"] = jr[1]
-                except Exception:
-                    pass
 
         team_accounts = [
             {
@@ -4737,54 +4181,6 @@ def _extract_guild_main_info(raw_bytes: bytes, cid: str, default_region: str) ->
     return None
 
 
-
-async def _mint_clan_auth_candidate(region: str = "BD"):
-    """When every stored token is expired (e.g. right after a redeploy),
-    clan info sync fails and guild names/glory stop showing. Log in one
-    known account (team/pool/storage) to mint a fresh candidate."""
-    reg = str(region or "BD").upper()
-    pairs = []
-    try:
-        for t in load_all_team_files():
-            for a in t.get("accounts", []):
-                if a.get("uid") and a.get("password"):
-                    pairs.append((str(a["uid"]), str(a["password"])))
-    except Exception:
-        pass
-    if not pairs:
-        try:
-            for a in (storage.kv_get("accounts") or []):
-                if isinstance(a, dict) and a.get("uid") and a.get("password"):
-                    pairs.append((str(a["uid"]), str(a["password"])))
-        except Exception:
-            pass
-    if not pairs:
-        try:
-            for a in (storage.kv_get("pool_accounts") or []):
-                if isinstance(a, dict) and a.get("uid") and a.get("password"):
-                    pairs.append((str(a["uid"]), str(a["password"])))
-        except Exception:
-            pass
-    seen = set()
-    for uid, pw in pairs:
-        if uid in seen:
-            continue
-        seen.add(uid)
-        try:
-            loop = asyncio.get_running_loop()
-            ad = await loop.run_in_executor(None, _sync_full_login, uid, pw, reg)
-            if ad and ad.get("token"):
-                if ad.get("functional_addrs"):
-                    cache_set(uid, ad)
-                bot_state.log(f"[CLAN] Minted fresh clan-info auth via UID {uid}", "info")
-                return (ad["token"], _normalize_server_url(ad.get("server_url"), reg), int(ad.get("server_time") or 0))
-        except Exception:
-            continue
-        if len(seen) >= 3:
-            break
-    return None
-
-
 async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = False) -> dict:
     cid = str(clan_id or "").strip()
     if not cid or not cid.isdigit():
@@ -4808,10 +4204,7 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
     member_glory_map: Dict[str, int] = {}
     sync_ok = False
     cands = _pick_clan_auth_candidates(region)
-    async def _try_clan_cands(_cands):
-        nonlocal info_res, sync_ok
-        if not _cands:
-            return
+    if cands:
         try:
             rel_ver, _, _ = await _get_version_config_cached(region)
             req_msg = infoClan_pb2.GuildReq()
@@ -4819,7 +4212,7 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
             req_msg.garena = 1
             payload = AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(req_msg.SerializeToString(), AES.block_size))
             hc = _get_app_http_client()
-            for tok, base_url, srv_t in _cands[:4]:
+            for tok, base_url, srv_t in cands[:4]:
                 hdrs = {
                     "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
                     "Accept": "*/*",
@@ -4855,14 +4248,6 @@ async def fetch_clan_info_live(clan_id: str, region: str = "BD", force: bool = F
                     continue
         except Exception:
             pass
-
-    await _try_clan_cands(cands)
-    if not sync_ok:
-        # All stored tokens may be expired (common right after a redeploy):
-        # mint a fresh auth candidate by logging in a known account, retry.
-        _minted = await _mint_clan_auth_candidate(region)
-        if _minted:
-            await _try_clan_cands([_minted])
 
     if sync_ok:
         ch["last_sync_ok"] = True
@@ -5586,8 +4971,6 @@ async def _squad_watchdog_loop():
 
                     if bot_state.is_paused(uid_s) or bot_state.is_paused(acc_id):
                         continue
-                    if is_banned(uid_s):
-                        continue
 
                     live = bot_state.get_account(acc_id) or bot_state.get_account(uid_s)
                     st = str(live.get("status") or "").upper()
@@ -5607,17 +4990,6 @@ async def _squad_watchdog_loop():
                                     server_url=a.get("server_url"),
                                     release_version=a.get("release_version"),
                                 )
-                                if not ok_j:
-                                    # Stored JWT may be expired (Garena tokens last ~8h):
-                                    # re-login for a fresh token and retry the join once.
-                                    _ra = {"uid": uid_s, "password": pwd, "jwt_token": tok,
-                                           "server_time": a.get("server_time"), "pooled_at": 0}
-                                    if await _refresh_jwt_for_join(_ra, reg, force=True):
-                                        ok_j, msg_j = await join_clan(
-                                            _ra.get("jwt_token") or tok, cid, region=reg,
-                                            server_url=_ra.get("server_url") or a.get("server_url"),
-                                            release_version=_ra.get("release_version") or a.get("release_version"),
-                                        )
                                 if ok_j:
                                     _update_team_clan_status(gid, uid_s, True, msg_j)
 
@@ -5685,9 +5057,8 @@ async def _pool_refill_loop():
                 if acc:
                     total = pool_add([acc], region)
                     bot_state.log(f"[POOL] +1 ready account ({region}) — pool {pool_count(region)}/{POOL_TARGET}", "info")
-                # Slow drip: rapid guest registrations trip Garena's
-                # protection system. Jittered, slower on direct IP.
-                await asyncio.sleep(random.uniform(6, 12) if get_proxy_count() > 0 else random.uniform(35, 60))
+                # Slow drip on direct IP; faster when proxies spread the load.
+                await asyncio.sleep(3 if get_proxy_count() > 0 else 20)
                 break
             if not did_work:
                 await asyncio.sleep(30)

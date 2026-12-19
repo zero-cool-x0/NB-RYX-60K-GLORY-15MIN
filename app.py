@@ -83,11 +83,15 @@ from guest_generator import (
     get_proxies_text,
     get_proxy_count,
     pool_add,
+    pool_age_stats,
     pool_count,
     pool_status,
     pool_take,
+    pool_take_aged,
     save_proxies_text,
 )
+
+import calm_mode
 
 # ==================== CONFIGURATION ====================
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -224,6 +228,28 @@ _CLAN_HIST_LOCK = threading.RLock()
 _PENDING_CREDITS: Dict[str, int] = {}
 _REJOIN_COOLDOWN: Dict[str, float] = {}
 _WORKER_HEAL_COOLDOWN: Dict[str, float] = {}
+
+# ==================== CALM MODE (pacing) ====================
+# Gentle bot usage after the 2026-12-19 account burn: replacements are
+# capped + delayed, pool bots must age before launching, watchdog
+# restarts back off, and worker starts are capped + staggered. All
+# knobs are env-tunable via calm_mode (CALM_*); log lines use [CALM].
+_CALM_PACER = calm_mode.ReplacementPacer()
+_CALM_TOPUP = calm_mode.CooldownGate()
+_CALM_BACKOFF = calm_mode.BackoffTracker()
+_CALM_BACKOFF_LOGGED: Dict[str, float] = {}
+_CALM_GATE = calm_mode.WorkerGate(
+    log=lambda m: bot_state.log(m, "info"))
+
+
+def _start_worker(uid: str, coro_factory) -> "asyncio.Task":
+    """Start a bot worker through the calm gate (concurrency cap +
+    staggered start). The task exists immediately, so account_workers
+    bookkeeping is unchanged; the gate queues it if slots are full."""
+    uid = str(uid)
+    task = asyncio.create_task(_CALM_GATE.run(uid, coro_factory))
+    bot_state.account_workers[uid] = task
+    return task
 
 
 # ==================== TERMINAL OUTPUT & LOGGING ====================
@@ -2591,6 +2617,7 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
                              clan_override: Optional[str] = None, group_id: str = "default"):
     uid_str = str(uid)
     bot_state.account_workers[uid_str] = asyncio.current_task()
+    _drop_streak = 0
     while True:
         try:
             bot_state.update_status(uid_str, "CONNECTING")
@@ -2601,20 +2628,32 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
                 asyncio.create_task(_handle_dead_account(uid_str, "banned"))
                 break
             if not ad:
-                bot_state.log(f"Login failed for {uid_str}. Retrying in 2s...", "warning")
-                await asyncio.sleep(2)
+                _drop_streak += 1
+                _wait = calm_mode.backoff_delay(_drop_streak) or 2
+                bot_state.log(f"Login failed for {uid_str}. Retrying in {int(_wait)}s [CALM drop x{_drop_streak}]...", "warning")
+                await asyncio.sleep(_wait)
                 continue
 
             bot_state.log(f"[AUTHENTICATED] {uid_str} ({ad.get('nickname')}) | Group: {group_id}", "success")
+            _sess_t0 = time.time()
             await run_account_worker(ad, uid_str, region_override, clan_override, group_id=group_id)
-            await asyncio.sleep(0.15)
+            if time.time() - _sess_t0 >= 120.0:
+                _drop_streak = 0
+                _wait = calm_mode.WORKER_BACKOFF_BASE_SEC or 0.15
+            else:
+                _drop_streak += 1
+                _wait = calm_mode.backoff_delay(_drop_streak) or 0.15
+            bot_state.log(f"Session end {uid_str}, reconnect {int(_wait)}s [CALM drop x{_drop_streak}]", "warning")
+            await asyncio.sleep(_wait)
 
         except asyncio.CancelledError:
             bot_state.update_status(uid_str, "OFFLINE")
             break
         except Exception as e:
-            bot_state.log(f"Loop error for {uid_str}: {e}", "error")
-            await asyncio.sleep(1.5)
+            _drop_streak += 1
+            _wait = calm_mode.backoff_delay(_drop_streak) or 1.5
+            bot_state.log(f"Loop error for {uid_str}: {e} — retry {int(_wait)}s [CALM]", "error")
+            await asyncio.sleep(_wait)
 
 
 # ==================== POST-LAUNCH GUILD VERIFICATION ====================
@@ -2653,10 +2692,9 @@ async def _verify_bots_in_guild(clan_id: str, region: str, account_ids: List[str
 # empty / replacement cap) and purges ERROR-stuck bots whose worker died
 # without notifying.
 _DEAD_KV_KEY = "dead_accounts"
-_PURGE_MAX_PER_HOUR = 6
-_purge_times: Dict[str, List[float]] = {}
+# Calm mode: replacement pacing (cap + post-purge delay) lives in
+# _CALM_PACER; watchdog top-up cooldown in _CALM_TOPUP (see calm_mode.py).
 _purge_lock = asyncio.Lock()
-_TOPUP_COOLDOWN: Dict[str, float] = {}
 
 
 def _load_dead_accounts() -> set:
@@ -2688,17 +2726,6 @@ def _clear_dead(uid: str) -> None:
     dead = _load_dead_accounts()
     dead.discard(str(uid))
     _save_dead_accounts(dead)
-
-
-def _purge_allowed(gid: str) -> bool:
-    now = time.time()
-    lst = [t for t in _purge_times.get(gid, []) if now - t < 3600]
-    _purge_times[gid] = lst
-    return len(lst) < _PURGE_MAX_PER_HOUR
-
-
-def _purge_record(gid: str) -> None:
-    _purge_times.setdefault(gid, []).append(time.time())
 
 
 def _remove_bot_from_state(uid_str: str) -> None:
@@ -2823,24 +2850,23 @@ def _launch_bot_worker(a: Dict[str, Any], region: str, clan_id: str, gid: str, o
         owner_username=owner_clean,
     )
     bot_state.update_status(acc_id_s, "CONNECTING", 0)
-    task = asyncio.create_task(br_engine.account_loop_guest(
+    _start_worker(uid_s, lambda: br_engine.account_loop_guest(
         uid_s, a["password"],
         region_override=region, clan_override=clan_id,
         group_id=gid
     ))
-    bot_state.account_workers[uid_s] = task
 
 
 async def _get_replacement_account(region: str) -> Optional[Dict[str, Any]]:
-    # Draw from the pool, skipping any account already known dead/banned
-    # (pool_take also filters these; this guard is belt-and-braces and
-    # bounds the retry loop). A drawn account that turns out banned at
-    # login is purged by the worker's on_account_dead path and replaced
-    # again under the same hourly cap.
+    # Calm mode: draw only AGED pool accounts (pooled_at at least
+    # CALM_MIN_POOL_AGE_SEC old). Young bots stay in the pool; if none is
+    # aged yet the slot stays empty and the watchdog retries later — no
+    # spin loop, no fresh-account launches. Dead/banned accounts are
+    # skipped (pool load also filters them; this is belt-and-braces).
     dead_set = _load_dead_accounts()
     for _attempt in range(3):
         try:
-            pooled = pool_take(region, 1)
+            pooled = pool_take_aged(region, 1, calm_mode.MIN_POOL_AGE_SEC)
         except Exception:
             pooled = []
         if not pooled:
@@ -2851,15 +2877,34 @@ async def _get_replacement_account(region: str) -> Optional[Dict[str, Any]]:
             bot_state.log(f"[PURGE] Pool draw skipped dead/banned account {cand_uid} — drawing another", "warning")
             continue
         return cand
+    # No aged account available. Report the aging state once per attempt
+    # (attempts are already throttled by the pacer + top-up cooldown).
+    try:
+        stats = pool_age_stats(region, calm_mode.MIN_POOL_AGE_SEC)
+    except Exception:
+        stats = {"aged": 0, "young": 0, "young_ready_in_sec": None}
+    if stats.get("young"):
+        ready_in = stats.get("young_ready_in_sec")
+        ready_txt = f"; next bot aged in ~{int(ready_in)}s" if ready_in else ""
+        bot_state.log(
+            f"[CALM] No aged pool bot for {region} yet — {stats['young']} bot(s) still aging "
+            f"(need {int(calm_mode.MIN_POOL_AGE_SEC)}s in pool){ready_txt}; slot waits", "warning")
+    # Keep the pipeline warm: generate one account INTO the pool so it can
+    # age, but never launch it fresh.
     try:
         loop = asyncio.get_running_loop()
         acc = await asyncio.wait_for(
             loop.run_in_executor(None, AccountGenerator.generate_pool_one, region),
             timeout=150,
         )
-        return acc or None
+        if acc:
+            pool_add([acc], region)
+            bot_state.log(
+                f"[CALM] Generated bot {acc.get('uid')} pooled to age "
+                f"({int(calm_mode.MIN_POOL_AGE_SEC)}s) — not launched fresh", "info")
     except Exception:
-        return None
+        pass
+    return None
 
 
 async def _insert_replacement(gid: str) -> bool:
@@ -2871,12 +2916,17 @@ async def _insert_replacement(gid: str) -> bool:
     clan_id = str(data.get("clan_id") or "")
     region = str(data.get("region") or "BD").upper()
     owner_clean = str(data.get("owner_username") or "")
-    if not _purge_allowed(gid):
-        bot_state.log(f"[PURGE] Squad #{gid}: replacement cap reached ({_PURGE_MAX_PER_HOUR}/h) — slot left for watchdog retry", "warning")
+    _allowed, _reason, _retry_after = _CALM_PACER.check(gid)
+    if not _allowed:
+        bot_state.log(
+            f"[CALM] Squad #{gid}: replacement held — {_reason}; "
+            f"retry in ~{int(_retry_after)}s "
+            f"(cap {calm_mode.REPLACEMENT_MAX_PER_HOUR}/h, delay {int(calm_mode.REPLACEMENT_DELAY_SEC)}s)",
+            "warning")
         return False
     repl = await _get_replacement_account(region)
     if not repl:
-        bot_state.log(f"[PURGE] Squad #{gid}: no replacement account available yet (pool empty) — watchdog will retry", "warning")
+        bot_state.log(f"[PURGE] Squad #{gid}: no aged replacement account available yet — watchdog will retry", "warning")
         return False
     live_rel, live_cv, _ = await _get_version_config_cached(region)
     tok_val = repl.get("jwt_token") or repl.get("token")
@@ -2901,8 +2951,10 @@ async def _insert_replacement(gid: str) -> bool:
         _invalidate_teams_memo()
     _seed_bot_cache_entry(repl, region, live_rel, live_cv)
     _launch_bot_worker(repl, region, clan_id, gid, owner_clean)
-    _purge_record(gid)
-    bot_state.log(f"[PURGE] Squad #{gid}: fresh bot {repl.get('uid')} added as replacement", "success")
+    _CALM_PACER.record_replacement(gid)
+    _age = calm_mode.account_age_sec(repl)
+    _age_txt = f" (pool age {int(_age)}s)" if _age is not None else ""
+    bot_state.log(f"[PURGE] Squad #{gid}: aged bot {repl.get('uid')} added as replacement{_age_txt}", "success")
     return True
 
 
@@ -2921,7 +2973,10 @@ async def _replace_dead_bot(gid: str, dead_uid: str, reason: str = "login-dead")
                     _invalidate_teams_memo()
         _mark_dead(dead_uid)
         _remove_bot_from_state(dead_uid)
-        bot_state.log(f"[PURGE] Squad #{gid}: {reason} bot {dead_uid} removed — replacing from pool", "warning")
+        _CALM_PACER.record_purge(gid)
+        bot_state.log(
+            f"[PURGE] Squad #{gid}: {reason} bot {dead_uid} removed — "
+            f"replacement after {int(calm_mode.REPLACEMENT_DELAY_SEC)}s calm delay", "warning")
         return await _insert_replacement(gid)
 
 
@@ -3034,23 +3089,27 @@ async def create_four_accounts(
                 owner_username=owner_clean,
             )
 
-        # Ready-pool first: pooled accounts launch instantly with no Garena
-        # register call, so a rate-limit cooldown cannot fail the launch.
+        # Calm mode: launch only AGED pool bots (in pool at least
+        # CALM_MIN_POOL_AGE_SEC). Freshly generated bots go INTO the pool
+        # to age instead of launching immediately — fresh accounts were
+        # being banned within minutes of launch. If fewer aged bots than
+        # requested exist, the squad launches short and the watchdog
+        # tops it up as bots age (credits refund the shortfall as before).
         accounts: List[Dict[str, Any]] = []
         try:
-            pooled = pool_take(region, count)
+            pooled = pool_take_aged(region, count, calm_mode.MIN_POOL_AGE_SEC)
         except Exception:
             pooled = []
         if pooled:
             accounts.extend(pooled)
             launch_meta["done"] = len(accounts)
-            _prog(f"[POOL] {len(pooled)} ready account pool theke neya holo ({len(accounts)}/{count})")
+            _prog(f"[POOL] {len(pooled)} aged ready account pool theke neya holo ({len(accounts)}/{count})")
 
-        # Generate any shortfall. On a Garena 429 cooldown, wait it out and
-        # retry instead of failing the launch (credits are only committed on
-        # success; the finally-block releases the reservation on failure).
-        gen_deadline = time.time() + 300
-        while len(accounts) < count:
+        # Generate any shortfall INTO the pool (bounded: at most two
+        # attempts, one Garena-cooldown wait), then re-draw aged bots.
+        gen_attempts = 0
+        while len(accounts) < count and gen_attempts < 2:
+            gen_attempts += 1
             need = count - len(accounts)
             gen: List[Dict[str, Any]] = []
             try:
@@ -3064,54 +3123,55 @@ async def create_four_accounts(
             except Exception:
                 gen = []
             if gen:
-                accounts.extend(gen)
-                launch_meta["done"] = len(accounts)
-                if len(accounts) >= count:
-                    break
-            # Pool may have been topped up meanwhile.
+                try:
+                    pool_add(gen, region)
+                except Exception:
+                    pass
+                _prog(
+                    f"[CALM] {len(gen)} naye bot pool e rakha holo — "
+                    f"{int(calm_mode.MIN_POOL_AGE_SEC // 60)} min age hole launch hobe, ekhn na")
             try:
-                extra = pool_take(region, count - len(accounts))
+                extra = pool_take_aged(region, count - len(accounts), calm_mode.MIN_POOL_AGE_SEC)
             except Exception:
                 extra = []
             if extra:
                 accounts.extend(extra)
                 launch_meta["done"] = len(accounts)
-                _prog(f"[POOL] Aro {len(extra)} ready account pool theke neya holo ({len(accounts)}/{count})")
+                _prog(f"[POOL] Aro {len(extra)} aged ready account pool theke neya holo ({len(accounts)}/{count})")
                 if len(accounts) >= count:
                     break
-            if time.time() >= gen_deadline:
+            if gen_attempts >= 2:
                 break
             rem = get_cooldown_remaining() if get_proxy_count() == 0 else 0
-            wait_s = max(6, rem + 2) if rem > 0 else 8
-            wait_s = min(wait_s, max(1, int(gen_deadline - time.time())))
             if rem > 0:
                 _prog(f"[WAIT] Garena rate-limit cooldown {rem}s — launch auto-resume hobe, wait koro...")
+                launch_meta["stage_text"] = f"Rate-limit cooldown {rem}s — auto-resume hobe"
+                await asyncio.sleep(min(rem + 2, 120))
             else:
-                _prog("[WAIT] Account ready hocche — ektu wait koro, launch auto-resume hobe...")
-            launch_meta["stage_text"] = f"Generating accounts · {len(accounts)} of {count} (waiting)"
-            slept = 0
-            while slept < wait_s and time.time() < gen_deadline:
-                step = min(5, wait_s - slept)
-                await asyncio.sleep(step)
-                slept += step
-                rem_now = get_cooldown_remaining() if get_proxy_count() == 0 else 0
-                if rem_now > 0:
-                    launch_meta["stage_text"] = f"Rate-limit cooldown {rem_now}s — auto-resume hobe"
-                try:
-                    extra = pool_take(region, count - len(accounts))
-                except Exception:
-                    extra = []
-                if extra:
-                    accounts.extend(extra)
-                    launch_meta["done"] = len(accounts)
-                    _prog(f"[POOL] Aro {len(extra)} ready account pool theke neya holo ({len(accounts)}/{count})")
-                    break
+                break
 
+        launch_meta["done"] = len(accounts)
         if not accounts:
-            err_msg = AccountGenerator.last_error or "Account generation failed"
-            launch_meta["error"] = f"Failed to generate accounts ({err_msg}). No credits were deducted."
+            try:
+                _stats = pool_age_stats(region, calm_mode.MIN_POOL_AGE_SEC)
+            except Exception:
+                _stats = {"young": 0, "young_ready_in_sec": None}
+            if _stats.get("young"):
+                _ready = _stats.get("young_ready_in_sec")
+                _ready_txt = f" Next bot ready in ~{int(_ready)}s." if _ready else ""
+                launch_meta["error"] = (
+                    f"[CALM] Pool e ekhono aged bot nai — bot der "
+                    f"{int(calm_mode.MIN_POOL_AGE_SEC // 60)} min age hote hobe.{_ready_txt} "
+                    f"No credits were deducted.")
+            else:
+                err_msg = AccountGenerator.last_error or "Account generation failed"
+                launch_meta["error"] = f"Failed to generate accounts ({err_msg}). No credits were deducted."
             _prog(f"[ERR] {launch_meta['error']}")
             return []
+        if len(accounts) < count:
+            _prog(
+                f"[CALM] {len(accounts)}/{count} aged bot diye launch hocche — "
+                f"baki slot bot age hole watchdog puron korbe")
 
         launch_meta["done"] = len(accounts)
         launch_meta["step"] = 3
@@ -3242,12 +3302,11 @@ async def create_four_accounts(
                 owner_username=owner_clean,
             )
             bot_state.update_status(acc_id_s, "CONNECTING", 0)
-            task = asyncio.create_task(br_engine.account_loop_guest(
+            _start_worker(uid_s, lambda a=a, uid_s=uid_s: br_engine.account_loop_guest(
                 uid_s, a["password"],
                 region_override=region, clan_override=clan_id,
                 group_id=gid
             ))
-            bot_state.account_workers[uid_s] = task
             launched_count += 1
             _prog(f"   [OK] Bot worker {i+1}/{len(accounts)} active (UID: {a['uid']})")
 
@@ -3603,8 +3662,7 @@ async def api_account_add(request):
         pwd = str(body.get("password", "")).strip()
         if not uid or not pwd:
             return aiohttp.web.json_response({"status": "error", "error": "UID and password required"})
-        task = asyncio.create_task(br_engine.account_loop_guest(uid, pwd))
-        bot_state.account_workers[uid] = task
+        _start_worker(uid, lambda: br_engine.account_loop_guest(uid, pwd))
         return aiohttp.web.json_response({"status": "ok"})
     except Exception as e:
         return aiohttp.web.json_response({"status": "error", "error": str(e)})
@@ -3744,10 +3802,10 @@ async def api_account_restart(request):
             # Manual restart revives an account the purge marked dead.
             _clear_dead(launch_uid)
             _clear_dead(uid)
-            task = asyncio.create_task(br_engine.account_loop_guest(
+            _CALM_BACKOFF.reset(launch_uid)
+            _start_worker(launch_uid, lambda: br_engine.account_loop_guest(
                 launch_uid, pwd, region_override=reg, clan_override=clan, group_id=gid
             ))
-            bot_state.account_workers[launch_uid] = task
             bot_state.update_status(resolved_key, "CONNECTING", 0)
             bot_state.log(f"[RESTART] Restarted bot worker for UID {launch_uid}", "info")
             return aiohttp.web.json_response({"ok": True, "message": f"Worker restarted for {launch_uid}"})
@@ -4156,10 +4214,10 @@ def _restart_team_accounts(t: dict) -> int:
                     pass
                 bot_state.account_workers.pop(k, None)
         if u and pwd:
-            task = asyncio.create_task(br_engine.account_loop_guest(
+            _CALM_BACKOFF.reset(u)
+            _start_worker(u, lambda u=u, pwd=pwd: br_engine.account_loop_guest(
                 u, pwd, region_override=reg, clan_override=clan, group_id=gid
             ))
-            bot_state.account_workers[u] = task
             bot_state.update_status(resolved, "CONNECTING", 0)
             affected += 1
     bot_state.log(f"[SQUAD] Restarted squad #{gid} ({affected} bots)", "info")
@@ -5289,6 +5347,10 @@ async def _squad_watchdog_loop():
 
                     live = bot_state.get_account(acc_id) or bot_state.get_account(uid_s)
                     st = str(live.get("status") or "").upper()
+                    if st in ("ONLINE", "IN_MATCH", "SEARCHING"):
+                        # Healthy again — clear the calm restart backoff.
+                        _CALM_BACKOFF.reset(uid_s)
+                        _CALM_BACKOFF_LOGGED.pop(uid_s, None)
                     if st == "ERROR":
                         # Safety net: an ERROR bot whose worker already
                         # exited without notifying (e.g. an old banned
@@ -5318,33 +5380,47 @@ async def _squad_watchdog_loop():
                                 if ok_j:
                                     _update_team_clan_status(gid, uid_s, True, msg_j)
 
-                    # 2) Auto-heal dead or long-stalled worker
+                    # 2) Auto-heal dead or long-stalled worker (calm mode:
+                    # growing restart backoff, no instant re-login storms;
+                    # workers queued in the calm gate are not "stalled").
                     w_task = bot_state.account_workers.get(uid_s)
                     upd_at = float(live.get("updated_at") or now)
                     is_dead = (w_task is None) or w_task.done()
                     is_stalled = (st in ("OFFLINE", "CONNECTING")) and ((now - upd_at) > 75.0)
-                    if (is_dead or is_stalled) and (now - _WORKER_HEAL_COOLDOWN.get(uid_s, 0.0)) >= 60.0:
-                        _WORKER_HEAL_COOLDOWN[uid_s] = now
-                        if w_task and not w_task.done():
-                            try:
-                                w_task.cancel()
-                            except Exception:
-                                pass
-                        new_task = asyncio.create_task(br_engine.account_loop_guest(
-                            uid_s, pwd, region_override=reg, clan_override=cid, group_id=gid
-                        ))
-                        bot_state.account_workers[uid_s] = new_task
-                        bot_state.update_status(acc_id, "CONNECTING", 0)
-                        bot_state.log(f"[WATCHDOG] Auto-healed bot worker UID {uid_s} (Squad #{gid})", "warning")
+                    if (is_dead or is_stalled) and not _CALM_GATE.is_pending(uid_s):
+                        if _CALM_BACKOFF.allowed(uid_s, now):
+                            _delay = _CALM_BACKOFF.record_restart(uid_s, now)
+                            if w_task and not w_task.done():
+                                try:
+                                    w_task.cancel()
+                                except Exception:
+                                    pass
+                            _start_worker(uid_s, lambda uid_s=uid_s, pwd=pwd, reg=reg, cid=cid, gid=gid: br_engine.account_loop_guest(
+                                uid_s, pwd, region_override=reg, clan_override=cid, group_id=gid
+                            ))
+                            bot_state.update_status(acc_id, "CONNECTING", 0)
+                            bot_state.log(
+                                f"[WATCHDOG] Auto-healed bot worker UID {uid_s} (Squad #{gid}) "
+                                f"[CALM restart #{_CALM_BACKOFF.streak(uid_s)}; next restart in >= {int(_delay)}s if it drops again]",
+                                "warning")
+                        else:
+                            _next_at = now + _CALM_BACKOFF.remaining(uid_s, now)
+                            if _CALM_BACKOFF_LOGGED.get(uid_s) != _next_at:
+                                _CALM_BACKOFF_LOGGED[uid_s] = _next_at
+                                bot_state.log(
+                                    f"[CALM] Worker {uid_s} restart held by backoff — "
+                                    f"{int(_CALM_BACKOFF.remaining(uid_s, now))}s left (drop x{_CALM_BACKOFF.streak(uid_s)})",
+                                    "info")
 
                 # 3) Top up squads that lost a bot to purge (slot left empty
                 # because the pool was empty or the hourly cap was hit).
                 try:
                     live_accs = [a for a in t.get("accounts", [])
                                  if str(a.get("uid") or "") and str(a.get("uid")) not in dead_set]
-                    if cid.isdigit() and len(live_accs) < TEAM_BOTS and (now - _TOPUP_COOLDOWN.get(gid, 0.0)) >= 120.0:
-                        _TOPUP_COOLDOWN[gid] = now
-                        bot_state.log(f"[WATCHDOG] Squad #{gid} has {len(live_accs)}/{TEAM_BOTS} bots — topping up from pool", "warning")
+                    if cid.isdigit() and len(live_accs) < TEAM_BOTS and _CALM_TOPUP.try_acquire(gid, now):
+                        bot_state.log(
+                            f"[WATCHDOG] Squad #{gid} has {len(live_accs)}/{TEAM_BOTS} bots — topping up from pool "
+                            f"[CALM top-up cooldown {int(calm_mode.TOPUP_COOLDOWN_SEC)}s]", "warning")
                         async with _purge_lock:
                             await _insert_replacement(gid)
                 except Exception:
@@ -5514,6 +5590,7 @@ async def main():
         f"Engine Config -> MaxConc={br_engine.MAX_CONCURRENT_MATCHES} | "
         f"Idle={br_engine.MATCH_IDLE_TIMEOUT}s | Search={br_engine.MATCH_SEARCH_TIMEOUT}s"
     )
+    print_info(f"[CALM] Calm mode -> {calm_mode.summary()}")
 
     app = create_web_app()
     runner = aiohttp.web.AppRunner(app)
@@ -5615,10 +5692,15 @@ async def main():
                     )
                     bot_state.update_status(str(cached_entry["account_id"]), "CONNECTING", 0)
 
-                    task = asyncio.create_task(br_engine.account_loop_guest(uid, pwd, region_override=reg, clan_override=clan, group_id=gid))
-                    bot_state.account_workers[uid] = task
-                    print_success(f"Autoloaded squad bot UID: {uid} | Clan: {clan}")
-                    await asyncio.sleep(0.08)
+                    # Calm mode: workers queue through the gate — at most
+                    # CALM_MAX_WORKERS active, starts staggered apart.
+                    _start_worker(uid, lambda uid=uid, pwd=pwd, reg=reg, clan=clan, gid=gid: br_engine.account_loop_guest(uid, pwd, region_override=reg, clan_override=clan, group_id=gid))
+                    print_success(f"Autoloaded squad bot UID: {uid} | Clan: {clan} (calm-queued)")
+        _gate_stats = _CALM_GATE.stats()
+        print_info(
+            f"[CALM] Boot: {_gate_stats['pending'] + _gate_stats['active']} squad bot(s) queued — "
+            f"max {_gate_stats['max_workers']} active workers, starts staggered "
+            f"{int(_gate_stats['stagger_sec'])}s apart; {calm_mode.summary()}")
 
     try:
         while True:

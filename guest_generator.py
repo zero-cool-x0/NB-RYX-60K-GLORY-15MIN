@@ -450,6 +450,58 @@ def pool_take(region: str, count: int) -> List[Dict[str, Any]]:
         return taken
 
 
+def pool_take_aged(region: str, count: int, min_age_sec: float) -> List[Dict[str, Any]]:
+    """Pop up to `count` accounts aged >= min_age_sec (oldest first).
+
+    Calm mode: young accounts stay in the pool to age; only aged ones are
+    handed out for worker launches. min_age_sec <= 0 behaves like pool_take.
+    """
+    r = str(region or "BD").upper()
+    want = max(0, int(count or 0))
+    if want == 0:
+        return []
+    min_age = float(min_age_sec or 0)
+    now = time.time()
+    with _POOL_LOCK:
+        items = _pool_load()
+        taken: List[Dict[str, Any]] = []
+        rest: List[Dict[str, Any]] = []
+        for a in items:
+            age = now - float(a.get("pooled_at") or 0)
+            if len(taken) < want and str(a.get("region") or "BD").upper() == r and age >= min_age:
+                taken.append(a)
+            else:
+                rest.append(a)
+        if taken:
+            _pool_save(rest)
+        return taken
+
+
+def pool_age_stats(region: str, min_age_sec: float) -> Dict[str, Any]:
+    """Aged/young counts for `region` plus seconds until the next young
+    account crosses the age threshold (None when no young account waits)."""
+    r = str(region or "BD").upper()
+    min_age = float(min_age_sec or 0)
+    now = time.time()
+    aged = 0
+    young = 0
+    ready_in: Optional[float] = None
+    with _POOL_LOCK:
+        items = _pool_load()
+    for a in items:
+        if str(a.get("region") or "BD").upper() != r:
+            continue
+        age = now - float(a.get("pooled_at") or 0)
+        if age >= min_age:
+            aged += 1
+        else:
+            young += 1
+            wait = min_age - age
+            if ready_in is None or wait < ready_in:
+                ready_in = wait
+    return {"aged": aged, "young": young, "young_ready_in_sec": ready_in}
+
+
 def pool_add(accounts: List[Dict[str, Any]], region: str) -> int:
     """Add freshly generated accounts to the pool. Returns new pool size."""
     r = str(region or "BD").upper()

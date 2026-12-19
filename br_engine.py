@@ -54,6 +54,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from protobuf_decoder.protobuf_decoder import Parser
 from message_ids import MESSAGE_ID_TO_NAME
+import calm_mode
 try:
     import JXETeam_pb2 as JXE_XT
     import JXEFF_pb2 as JXE_X
@@ -4066,9 +4067,13 @@ async def functional_battle_royale(addrs, starter_packet, account_region, client
                 reconnects += 1
                 if reconnects > max_reconnects:
                     reconnects = 0
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(max(calm_mode.backoff_delay(1), 0.5))
                     continue
-                await asyncio.sleep(bypass_human_reconnect_delay(reconnects))
+                # Calm mode: reconnect backoff floor 60s, doubling per
+                # consecutive drop (cap 10 min) — no instant re-login storms.
+                await asyncio.sleep(max(
+                    calm_mode.backoff_delay(reconnects),
+                    bypass_human_reconnect_delay(reconnects)))
             finally:
                 _team_active['flag'] = False
                 for tk in (team_coord_task, member_trigger_task):
@@ -4510,6 +4515,7 @@ def _notify_account_dead(uid, reason):
 async def account_loop_guest(uid, password, region_override=None, clan_override=None, group_id=None):
     dead_streak = 0
     fail_streak = 0
+    drop_streak = 0
     while True:
         try:
             print_info(f'[LOGIN] Guest {uid}...')
@@ -4538,8 +4544,9 @@ async def account_loop_guest(uid, password, region_override=None, clan_override=
                         pass
                     _notify_account_dead(uid, 'login-dead')
                     break
-                _wait = min(30.0, 5.0 * dead_streak) if ad == 'LOGIN_DEAD' else min(15.0, 2.0 + fail_streak)
-                print_error(f'Login failed {uid}, retry {int(_wait)}s (dead x{dead_streak}, fail x{fail_streak})')
+                _old_wait = min(30.0, 5.0 * dead_streak) if ad == 'LOGIN_DEAD' else min(15.0, 2.0 + fail_streak)
+                _wait = max(calm_mode.backoff_delay(max(dead_streak, fail_streak)), _old_wait)
+                print_error(f'Login failed {uid}, retry {int(_wait)}s [CALM] (dead x{dead_streak}, fail x{fail_streak})')
                 try:
                     bot_state.update_status(str(uid), 'ERROR')
                 except Exception:
@@ -4554,11 +4561,17 @@ async def account_loop_guest(uid, password, region_override=None, clan_override=
                 bot_state.register_account(uid=str(ad['account_id']), nickname=ad.get('nickname', f"Player_{ad['account_id']}"), region=ad.get('region', 'BD'), level=ad.get('level', 1), exp=ad.get('exp', 0), likes=ad.get('likes', 0), token=ad.get('token'), auth_uid=str(uid))
             _sess_t0 = time.time()
             await run_account_worker(ad, uid, group_id=group_id, clan_id=clan_override)
-            if time.time() - _sess_t0 >= 60.0:
+            _sess_len = time.time() - _sess_t0
+            if _sess_len >= 120.0:
                 dead_streak = 0
                 fail_streak = 0
-            print_warning(f'Session end {uid}, reconnect 0.15s')
-            await asyncio.sleep(0.15)
+                drop_streak = 0
+                _wait = calm_mode.WORKER_BACKOFF_BASE_SEC or 0.15
+            else:
+                drop_streak += 1
+                _wait = calm_mode.backoff_delay(drop_streak) or 0.15
+            print_warning(f'Session end {uid} ({int(_sess_len)}s), reconnect {int(_wait)}s [CALM drop x{drop_streak}]')
+            await asyncio.sleep(_wait)
         except asyncio.CancelledError:
             print_warning(f'Worker {uid} stopped')
             cancel_matches_for_uid(uid)
@@ -4569,27 +4582,41 @@ async def account_loop_guest(uid, password, region_override=None, clan_override=
             break
         except Exception as e:
             fail_streak += 1
-            print_error(f'Error {uid}: {e}, retry 1.5s')
-            await asyncio.sleep(1.5)
+            drop_streak += 1
+            _wait = calm_mode.backoff_delay(drop_streak) or 1.5
+            print_error(f'Error {uid}: {e}, retry {int(_wait)}s [CALM drop x{drop_streak}]')
+            await asyncio.sleep(_wait)
 
 async def account_loop_token(token):
     label = token[:10]
+    drop_streak = 0
     while True:
         try:
             ad = await process_account_token(token)
             if not ad:
-                print_error('Login token fail, retry 2s')
-                await asyncio.sleep(2)
+                drop_streak += 1
+                _wait = calm_mode.backoff_delay(drop_streak) or 2
+                print_error(f'Login token fail, retry {int(_wait)}s [CALM drop x{drop_streak}]')
+                await asyncio.sleep(_wait)
                 continue
             acc_id = str(ad['account_id'])
+            _sess_t0 = time.time()
             await run_account_worker(ad, acc_id)
-            await asyncio.sleep(0.15)
+            if time.time() - _sess_t0 >= 120.0:
+                drop_streak = 0
+                _wait = calm_mode.WORKER_BACKOFF_BASE_SEC or 0.15
+            else:
+                drop_streak += 1
+                _wait = calm_mode.backoff_delay(drop_streak) or 0.15
+            await asyncio.sleep(_wait)
         except asyncio.CancelledError:
             print_warning(f'Token {label} stopped')
             break
         except Exception as e:
-            print_error(f'Token error: {e}, retry 1.5s')
-            await asyncio.sleep(1.5)
+            drop_streak += 1
+            _wait = calm_mode.backoff_delay(drop_streak) or 1.5
+            print_error(f'Token error: {e}, retry {int(_wait)}s [CALM drop x{drop_streak}]')
+            await asyncio.sleep(_wait)
 
 def load_accounts():
     accounts = []

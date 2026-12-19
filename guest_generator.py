@@ -365,18 +365,48 @@ POOL_TARGET = max(0, min(200, int(os.environ.get("POOL_TARGET_ACCOUNTS", "40") o
 POOL_MAX_AGE_SEC = 7 * 86400
 _POOL_LOCK = threading.Lock()
 
+# Keep in sync with app.py's _DEAD_KV_KEY: accounts app.py has marked
+# permanently dead (banned / login-dead) must never be drawn from the pool.
+DEAD_KV_KEY = "dead_accounts"
+
+
+def _dead_uid_set() -> set:
+    try:
+        d = storage.kv_get(DEAD_KV_KEY)
+        if isinstance(d, dict):
+            return {str(x) for x in d.get("uids", [])}
+        if isinstance(d, list):
+            return {str(x) for x in d}
+    except Exception:
+        pass
+    return set()
+
 
 def _pool_load() -> List[Dict[str, Any]]:
     d = storage.kv_get("pool_accounts")
     items = d if isinstance(d, list) else []
     now = time.time()
+    dead = _dead_uid_set()
     fresh = []
+    removed = 0
     for a in items:
         if not isinstance(a, dict) or not a.get("uid") or not a.get("password"):
+            removed += 1
+            continue
+        if str(a.get("uid")) in dead:
+            # Permanently dead/banned — purge from the pool for good so
+            # pool_count drops and the refiller tops the pool back up.
+            removed += 1
             continue
         if now - float(a.get("pooled_at") or 0) > POOL_MAX_AGE_SEC:
+            removed += 1
             continue
         fresh.append(a)
+    if removed:
+        try:
+            _pool_save(fresh)
+        except Exception:
+            pass
     return fresh
 
 
@@ -426,12 +456,13 @@ def pool_add(accounts: List[Dict[str, Any]], region: str) -> int:
     with _POOL_LOCK:
         items = _pool_load()
         seen = {str(a.get("uid")) for a in items}
+        dead = _dead_uid_set()
         now = time.time()
         for a in accounts or []:
             if not isinstance(a, dict) or not a.get("uid") or not a.get("password"):
                 continue
             uid_s = str(a.get("uid"))
-            if uid_s in seen:
+            if uid_s in seen or uid_s in dead:
                 continue
             entry = dict(a)
             entry["region"] = r

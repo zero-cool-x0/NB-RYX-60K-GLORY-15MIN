@@ -13,7 +13,8 @@
 #     server_time for the TCP starter packet).
 #   * MajorLogin HTTP 500 is surfaced as LOGIN_DEAD; account_loop_guest marks
 #     repeatedly-dead accounts DEAD and notifies bot_state.on_account_dead so
-#     app.py can purge/replace them instead of retrying forever.
+#     app.py can purge/replace them instead of retrying forever. Permanently
+#     BANNED accounts take the same purge/replace path (reason='banned').
 #   * 0b00 server-kick frames (code 11) invalidate the cache and re-login.
 import sys, asyncio, httpx, random, json, socket, struct, time, os, uuid, threading
 import itertools, secrets, traceback, base64, collections, math
@@ -4484,6 +4485,28 @@ async def run_account_worker(ad, label, group_id=None, clan_id=None):
                 except Exception:
                     pass
 
+def _notify_account_dead(uid, reason):
+    """Tell app.py this account is permanently unusable (banned or
+    login-dead) so it can purge the bot from its squad and replace it
+    from the pool. Safe no-op when no callback is wired (standalone)."""
+    _cb = getattr(bot_state, 'on_account_dead', None)
+    if _cb is None:
+        return
+    try:
+        _r = _cb(str(uid), reason)
+        if asyncio.iscoroutine(_r):
+            asyncio.create_task(_r)
+    except TypeError:
+        # Older callback signature without the reason argument.
+        try:
+            _r = _cb(str(uid))
+            if asyncio.iscoroutine(_r):
+                asyncio.create_task(_r)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
 async def account_loop_guest(uid, password, region_override=None, clan_override=None, group_id=None):
     dead_streak = 0
     fail_streak = 0
@@ -4496,11 +4519,12 @@ async def account_loop_guest(uid, password, region_override=None, clan_override=
                 pass
             ad = await process_account_uid_pass(uid, password, region_hint=region_override)
             if ad == 'BANNED':
-                print_error(f'[BANNED] Account {uid} permanently banned — stopping worker')
+                print_error(f'[BANNED] Account {uid} permanently banned — marking DEAD for purge/replace')
                 try:
-                    bot_state.update_status(str(uid), 'ERROR')
+                    bot_state.update_status(str(uid), 'DEAD', 0)
                 except Exception:
                     pass
+                _notify_account_dead(uid, 'banned')
                 break
             if ad == 'LOGIN_DEAD' or not ad:
                 if ad == 'LOGIN_DEAD':
@@ -4512,14 +4536,7 @@ async def account_loop_guest(uid, password, region_override=None, clan_override=
                         bot_state.update_status(str(uid), 'DEAD', 0)
                     except Exception:
                         pass
-                    _cb = getattr(bot_state, 'on_account_dead', None)
-                    if _cb is not None:
-                        try:
-                            _r = _cb(str(uid))
-                            if asyncio.iscoroutine(_r):
-                                asyncio.create_task(_r)
-                        except Exception:
-                            pass
+                    _notify_account_dead(uid, 'login-dead')
                     break
                 _wait = min(30.0, 5.0 * dead_streak) if ad == 'LOGIN_DEAD' else min(15.0, 2.0 + fail_streak)
                 print_error(f'Login failed {uid}, retry {int(_wait)}s (dead x{dead_streak}, fail x{fail_streak})')

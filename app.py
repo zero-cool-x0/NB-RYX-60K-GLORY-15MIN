@@ -2596,8 +2596,9 @@ async def account_loop_guest(uid: str, password: str, region_override: Optional[
             bot_state.update_status(uid_str, "CONNECTING")
             ad = await process_account_uid_pass(uid_str, password, region_override)
             if ad == "BANNED":
-                bot_state.update_status(uid_str, "ERROR")
-                bot_state.log(f"[BANNED] Account {uid_str} banned — stopping worker", "error")
+                bot_state.update_status(uid_str, "DEAD", 0)
+                bot_state.log(f"[BANNED] Account {uid_str} banned — purging & replacing", "error")
+                asyncio.create_task(_handle_dead_account(uid_str, "banned"))
                 break
             if not ad:
                 bot_state.log(f"Login failed for {uid_str}. Retrying in 2s...", "warning")
@@ -2642,12 +2643,15 @@ async def _verify_bots_in_guild(clan_id: str, region: str, account_ids: List[str
 
 
 # ==================== DEAD-ACCOUNT PURGE / REPLACE ====================
-# br_engine marks an account DEAD after repeated MajorLogin HTTP 500s (or a
-# long run of generic login failures) and calls bot_state.on_account_dead.
-# The dead account is removed from its squad and replaced from the ready
-# pool (or a freshly generated account), so squads never hold login-dead
-# bots that retry forever. The watchdog tops up any slot a purge could not
-# fill immediately (pool empty / replacement cap).
+# br_engine calls bot_state.on_account_dead when an account is permanently
+# unusable: BANNED (reason="banned") or login-dead after repeated
+# MajorLogin HTTP 500s / a long run of generic login failures
+# (reason="login-dead"). The dead account is removed from its squad and
+# replaced from the ready pool (or a freshly generated account), so squads
+# never hold dead bots that retry forever or sit in ERROR with no worker.
+# The watchdog tops up any slot a purge could not fill immediately (pool
+# empty / replacement cap) and purges ERROR-stuck bots whose worker died
+# without notifying.
 _DEAD_KV_KEY = "dead_accounts"
 _PURGE_MAX_PER_HOUR = 6
 _purge_times: Dict[str, List[float]] = {}
@@ -2828,12 +2832,25 @@ def _launch_bot_worker(a: Dict[str, Any], region: str, clan_id: str, gid: str, o
 
 
 async def _get_replacement_account(region: str) -> Optional[Dict[str, Any]]:
-    try:
-        pooled = pool_take(region, 1)
-    except Exception:
-        pooled = []
-    if pooled:
-        return pooled[0]
+    # Draw from the pool, skipping any account already known dead/banned
+    # (pool_take also filters these; this guard is belt-and-braces and
+    # bounds the retry loop). A drawn account that turns out banned at
+    # login is purged by the worker's on_account_dead path and replaced
+    # again under the same hourly cap.
+    dead_set = _load_dead_accounts()
+    for _attempt in range(3):
+        try:
+            pooled = pool_take(region, 1)
+        except Exception:
+            pooled = []
+        if not pooled:
+            break
+        cand = pooled[0]
+        cand_uid = str(cand.get("uid") or "")
+        if cand_uid and cand_uid in dead_set:
+            bot_state.log(f"[PURGE] Pool draw skipped dead/banned account {cand_uid} — drawing another", "warning")
+            continue
+        return cand
     try:
         loop = asyncio.get_running_loop()
         acc = await asyncio.wait_for(
@@ -2889,7 +2906,7 @@ async def _insert_replacement(gid: str) -> bool:
     return True
 
 
-async def _replace_dead_bot(gid: str, dead_uid: str) -> bool:
+async def _replace_dead_bot(gid: str, dead_uid: str, reason: str = "login-dead") -> bool:
     dead_uid = str(dead_uid)
     async with _purge_lock:
         with _DATA_LOCK:
@@ -2904,13 +2921,15 @@ async def _replace_dead_bot(gid: str, dead_uid: str) -> bool:
                     _invalidate_teams_memo()
         _mark_dead(dead_uid)
         _remove_bot_from_state(dead_uid)
-        bot_state.log(f"[PURGE] Squad #{gid}: login-dead bot {dead_uid} removed — replacing from pool", "warning")
+        bot_state.log(f"[PURGE] Squad #{gid}: {reason} bot {dead_uid} removed — replacing from pool", "warning")
         return await _insert_replacement(gid)
 
 
-async def _handle_dead_account(uid_str: str) -> None:
-    """br_engine callback: account is login-dead; purge + replace it."""
+async def _handle_dead_account(uid_str: str, reason: str = "login-dead") -> None:
+    """br_engine callback: account is permanently unusable (banned or
+    login-dead); purge it from its squad and replace it from the pool."""
     uid_str = str(uid_str)
+    reason = str(reason or "login-dead")
     gid = None
     for t in load_all_team_files():
         for a in t.get("accounts", []):
@@ -2922,9 +2941,9 @@ async def _handle_dead_account(uid_str: str) -> None:
     if not gid:
         _mark_dead(uid_str)
         _remove_bot_from_state(uid_str)
-        bot_state.log(f"[PURGE] Dead bot {uid_str} not in any squad — removed from state", "warning")
+        bot_state.log(f"[PURGE] Dead bot {uid_str} ({reason}) not in any squad — removed from state", "warning")
         return
-    await _replace_dead_bot(gid, uid_str)
+    await _replace_dead_bot(gid, uid_str, reason)
 
 
 # ==================== FOUR-ACCOUNT SQUAD CREATION ====================
@@ -5271,6 +5290,16 @@ async def _squad_watchdog_loop():
                     live = bot_state.get_account(acc_id) or bot_state.get_account(uid_s)
                     st = str(live.get("status") or "").upper()
                     if st == "ERROR":
+                        # Safety net: an ERROR bot whose worker already
+                        # exited without notifying (e.g. an old banned
+                        # break) would otherwise sit in the squad forever
+                        # — never healed, never topped up. Route it
+                        # through purge/replace like any other dead bot.
+                        _wt = bot_state.account_workers.get(uid_s)
+                        if (_wt is None or _wt.done()) and (now - _WORKER_HEAL_COOLDOWN.get(uid_s, 0.0)) >= 120.0:
+                            _WORKER_HEAL_COOLDOWN[uid_s] = now
+                            bot_state.log(f"[WATCHDOG] Bot {uid_s} stuck in ERROR with no live worker (Squad #{gid}) — purging & replacing", "warning")
+                            await _handle_dead_account(uid_s, "stalled-error")
                         continue
 
                     # 1) Auto-rejoin guild if bot isn't confirmed in member list

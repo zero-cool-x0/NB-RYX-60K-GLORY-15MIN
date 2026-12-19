@@ -1646,7 +1646,8 @@ async def start_game_battle_royale(region: str, client_version: str, writer: asy
 # ==================== CLAN / GUILD JOIN ====================
 def _create_clan_payload(clan_id: str) -> Optional[bytes]:
     try:
-        raw = encode_varint(0x08) + encode_varint(int(clan_id))
+        # OB56 RequestJoinClan payload: field 1 = clan_id, field 2 = 1.
+        raw = encode_varint(0x08) + encode_varint(int(clan_id)) + encode_varint(0x10) + encode_varint(1)
         return AES.new(AES_KEY, AES.MODE_CBC, AES_IV).encrypt(pad(raw, AES.block_size))
     except Exception:
         return None
@@ -2640,6 +2641,292 @@ async def _verify_bots_in_guild(clan_id: str, region: str, account_ids: List[str
         pass
 
 
+# ==================== DEAD-ACCOUNT PURGE / REPLACE ====================
+# br_engine marks an account DEAD after repeated MajorLogin HTTP 500s (or a
+# long run of generic login failures) and calls bot_state.on_account_dead.
+# The dead account is removed from its squad and replaced from the ready
+# pool (or a freshly generated account), so squads never hold login-dead
+# bots that retry forever. The watchdog tops up any slot a purge could not
+# fill immediately (pool empty / replacement cap).
+_DEAD_KV_KEY = "dead_accounts"
+_PURGE_MAX_PER_HOUR = 6
+_purge_times: Dict[str, List[float]] = {}
+_purge_lock = asyncio.Lock()
+_TOPUP_COOLDOWN: Dict[str, float] = {}
+
+
+def _load_dead_accounts() -> set:
+    try:
+        d = storage.kv_get(_DEAD_KV_KEY)
+        if isinstance(d, dict):
+            return {str(x) for x in d.get("uids", [])}
+        if isinstance(d, list):
+            return {str(x) for x in d}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_dead_accounts(uids) -> None:
+    try:
+        storage.kv_set(_DEAD_KV_KEY, {"uids": sorted(uids)[-500:], "updated_at": time.time()})
+    except Exception:
+        pass
+
+
+def _mark_dead(uid: str) -> None:
+    dead = _load_dead_accounts()
+    dead.add(str(uid))
+    _save_dead_accounts(dead)
+
+
+def _clear_dead(uid: str) -> None:
+    dead = _load_dead_accounts()
+    dead.discard(str(uid))
+    _save_dead_accounts(dead)
+
+
+def _purge_allowed(gid: str) -> bool:
+    now = time.time()
+    lst = [t for t in _purge_times.get(gid, []) if now - t < 3600]
+    _purge_times[gid] = lst
+    return len(lst) < _PURGE_MAX_PER_HOUR
+
+
+def _purge_record(gid: str) -> None:
+    _purge_times.setdefault(gid, []).append(time.time())
+
+
+def _remove_bot_from_state(uid_str: str) -> None:
+    uid_str = str(uid_str)
+    keys = {uid_str}
+    try:
+        keys.add(bot_state._resolve_uid(uid_str))
+    except Exception:
+        pass
+    for mp in (bot_state.game_to_auth_id, bot_state.auth_to_game_id):
+        mapped = mp.get(uid_str)
+        if mapped:
+            keys.add(str(mapped))
+    for k in list(keys):
+        t = bot_state.account_workers.pop(k, None)
+        if t is not None and not t.done():
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        bot_state.accounts.pop(k, None)
+        bot_state.account_credentials.pop(k, None)
+        bot_state.game_to_auth_id.pop(k, None)
+        bot_state.auth_to_game_id.pop(k, None)
+    for fn in (cache_invalidate, getattr(br_engine, "cache_invalidate", None)):
+        try:
+            if fn is not None:
+                fn(uid_str)
+        except Exception:
+            pass
+
+
+def _team_account_entry(a: Dict[str, Any], region: str, live_rel: str, live_cv: str) -> dict:
+    return {
+        "uid": str(a["uid"]),
+        "password": str(a["password"]),
+        "account_id": str(a.get("account_id", "")),
+        "nickname": str(a.get("name", "")),
+        "jwt_token": str(a.get("jwt_token") or a.get("token") or ""),
+        "server_url": _normalize_server_url(a.get("server_url"), region),
+        "functional_addrs": str(a.get("functional_addrs") or ""),
+        "informational_addrs": str(a.get("informational_addrs") or ""),
+        "server_time": int(a.get("server_time") or time.time()),
+        "release_version": str(a.get("release_version") or live_rel),
+        "client_version": str(a.get("client_version") or live_cv),
+        "clan_joined": bool(a.get("clan_joined")),
+        "clan_join_msg": str(a.get("clan_join_msg") or ""),
+        "aes_ak": a.get("aes_ak", ""),
+        "iv_i": a.get("iv_i", ""),
+    }
+
+
+def _seed_bot_cache_entry(a: Dict[str, Any], region: str, live_rel: str, live_cv: str) -> None:
+    uid_s = str(a["uid"])
+    tok_val = a.get("jwt_token") or a.get("token")
+    if not tok_val:
+        return
+    ak_val = a.get("aes_ak")
+    if isinstance(ak_val, str) and ak_val:
+        try:
+            ak_val = bytes.fromhex(ak_val)
+        except Exception:
+            ak_val = AES_KEY
+    elif not isinstance(ak_val, (bytes, bytearray)):
+        ak_val = AES_KEY
+    iv_val = a.get("iv_i")
+    if isinstance(iv_val, str) and iv_val:
+        try:
+            iv_val = bytes.fromhex(iv_val)
+        except Exception:
+            iv_val = AES_IV
+    elif not isinstance(iv_val, (bytes, bytearray)):
+        iv_val = AES_IV
+    st_val = int(a.get("server_time") or time.time())
+    f_addr = a.get("functional_addrs") or ("202.81.106.94:39699" if str(region).upper() != "IND" else "")
+    i_addr = a.get("informational_addrs") or "202.81.106.13:39801"
+    entry = {
+        "uid": uid_s,
+        "password": str(a["password"]),
+        "account_id": str(a.get("account_id") or uid_s),
+        "nickname": str(a.get("name") or a.get("nickname") or f"ɴʙʀʏx{uid_s[-4:]}"),
+        "region": region,
+        "level": int(a.get("level", 2) or 2),
+        "exp": int(a.get("exp", 48) or 48),
+        "likes": 0,
+        "token": tok_val,
+        "server_url": _normalize_server_url(a.get("server_url"), region),
+        "functional_addrs": f_addr,
+        "informational_addrs": i_addr,
+        "access_token": a.get("access_token"),
+        "auth_type": "guest",
+        "auth_uid": uid_s,
+        "auth_password": str(a["password"]),
+        "release_version": str(a.get("release_version") or live_rel),
+        "client_version": str(a.get("client_version") or live_cv),
+        "aes_ak": ak_val,
+        "iv_i": iv_val,
+        "server_time": st_val,
+    }
+    _existing_c = br_engine.cache_get(uid_s) or cache_get(uid_s)
+    if not entry.get("access_token") and isinstance(_existing_c, dict) and _existing_c.get("access_token"):
+        entry["access_token"] = _existing_c["access_token"]
+    if entry.get("access_token") and f_addr:
+        cache_set(uid_s, entry)
+        br_engine.cache_set(uid_s, entry)
+
+
+def _launch_bot_worker(a: Dict[str, Any], region: str, clan_id: str, gid: str, owner_clean: str) -> None:
+    uid_s = str(a["uid"])
+    acc_id_s = str(a.get("account_id") or uid_s)
+    bot_state.register_account(
+        uid=acc_id_s,
+        nickname=str(a.get("name") or a.get("nickname") or f"ɴʙʀʏx{uid_s[-4:]}"),
+        region=region,
+        level=int(a.get("level", 2) or 2),
+        exp=int(a.get("exp", 48) or 48),
+        likes=0,
+        token=str(a.get("jwt_token") or a.get("token") or ""),
+        auth_uid=uid_s,
+        group_id=gid,
+        clan_id=str(clan_id),
+        owner_username=owner_clean,
+    )
+    bot_state.update_status(acc_id_s, "CONNECTING", 0)
+    task = asyncio.create_task(br_engine.account_loop_guest(
+        uid_s, a["password"],
+        region_override=region, clan_override=clan_id,
+        group_id=gid
+    ))
+    bot_state.account_workers[uid_s] = task
+
+
+async def _get_replacement_account(region: str) -> Optional[Dict[str, Any]]:
+    try:
+        pooled = pool_take(region, 1)
+    except Exception:
+        pooled = []
+    if pooled:
+        return pooled[0]
+    try:
+        loop = asyncio.get_running_loop()
+        acc = await asyncio.wait_for(
+            loop.run_in_executor(None, AccountGenerator.generate_pool_one, region),
+            timeout=150,
+        )
+        return acc or None
+    except Exception:
+        return None
+
+
+async def _insert_replacement(gid: str) -> bool:
+    """Add one fresh bot to squad `gid` (guild join + cache seed + worker)."""
+    with _DATA_LOCK:
+        data = storage.kv_get(f"team:{gid}")
+    if not isinstance(data, dict):
+        return False
+    clan_id = str(data.get("clan_id") or "")
+    region = str(data.get("region") or "BD").upper()
+    owner_clean = str(data.get("owner_username") or "")
+    if not _purge_allowed(gid):
+        bot_state.log(f"[PURGE] Squad #{gid}: replacement cap reached ({_PURGE_MAX_PER_HOUR}/h) — slot left for watchdog retry", "warning")
+        return False
+    repl = await _get_replacement_account(region)
+    if not repl:
+        bot_state.log(f"[PURGE] Squad #{gid}: no replacement account available yet (pool empty) — watchdog will retry", "warning")
+        return False
+    live_rel, live_cv, _ = await _get_version_config_cached(region)
+    tok_val = repl.get("jwt_token") or repl.get("token")
+    if tok_val and clan_id.isdigit() and not repl.get("clan_joined"):
+        try:
+            ok_j, msg_j = await asyncio.wait_for(
+                join_clan(tok_val, clan_id, region=region,
+                          server_url=_normalize_server_url(repl.get("server_url"), region),
+                          release_version=repl.get("release_version") or live_rel),
+                timeout=10.0,
+            )
+            repl["clan_joined"] = bool(ok_j)
+            repl["clan_join_msg"] = msg_j
+        except Exception:
+            pass
+    with _DATA_LOCK:
+        data = storage.kv_get(f"team:{gid}")
+        if not isinstance(data, dict):
+            return False
+        data.setdefault("accounts", []).append(_team_account_entry(repl, region, live_rel, live_cv))
+        storage.kv_set(f"team:{gid}", data)
+        _invalidate_teams_memo()
+    _seed_bot_cache_entry(repl, region, live_rel, live_cv)
+    _launch_bot_worker(repl, region, clan_id, gid, owner_clean)
+    _purge_record(gid)
+    bot_state.log(f"[PURGE] Squad #{gid}: fresh bot {repl.get('uid')} added as replacement", "success")
+    return True
+
+
+async def _replace_dead_bot(gid: str, dead_uid: str) -> bool:
+    dead_uid = str(dead_uid)
+    async with _purge_lock:
+        with _DATA_LOCK:
+            data = storage.kv_get(f"team:{gid}")
+            if isinstance(data, dict):
+                accs = data.get("accounts", [])
+                kept = [a for a in accs
+                        if str(a.get("uid")) != dead_uid and str(a.get("account_id")) != dead_uid]
+                if len(kept) != len(accs):
+                    data["accounts"] = kept
+                    storage.kv_set(f"team:{gid}", data)
+                    _invalidate_teams_memo()
+        _mark_dead(dead_uid)
+        _remove_bot_from_state(dead_uid)
+        bot_state.log(f"[PURGE] Squad #{gid}: login-dead bot {dead_uid} removed — replacing from pool", "warning")
+        return await _insert_replacement(gid)
+
+
+async def _handle_dead_account(uid_str: str) -> None:
+    """br_engine callback: account is login-dead; purge + replace it."""
+    uid_str = str(uid_str)
+    gid = None
+    for t in load_all_team_files():
+        for a in t.get("accounts", []):
+            if str(a.get("uid")) == uid_str or str(a.get("account_id")) == uid_str:
+                gid = str(t.get("group_id") or t.get("clan_id") or "default")
+                break
+        if gid:
+            break
+    if not gid:
+        _mark_dead(uid_str)
+        _remove_bot_from_state(uid_str)
+        bot_state.log(f"[PURGE] Dead bot {uid_str} not in any squad — removed from state", "warning")
+        return
+    await _replace_dead_bot(gid, uid_str)
+
+
 # ==================== FOUR-ACCOUNT SQUAD CREATION ====================
 def _sync_global_creating_flag():
     bot_state.creating = any(bool(m.get("active")) for m in bot_state.launches.values())
@@ -3435,6 +3722,9 @@ async def api_account_restart(request):
             launch_uid = str(cred.get("auth_uid") or cred.get("uid") or launch_uid)
             reg = reg or cred.get("region")
         if pwd:
+            # Manual restart revives an account the purge marked dead.
+            _clear_dead(launch_uid)
+            _clear_dead(uid)
             task = asyncio.create_task(br_engine.account_loop_guest(
                 launch_uid, pwd, region_override=reg, clan_override=clan, group_id=gid
             ))
@@ -4031,6 +4321,7 @@ async def _fast_refresh_clan_for_uid(uid: str):
 
 
 bot_state.on_match_complete_cb = _fast_refresh_clan_for_uid
+bot_state.on_account_dead = _handle_dead_account
 
 
 def _load_clan_history() -> dict:
@@ -4947,6 +5238,7 @@ async def _squad_watchdog_loop():
             now = time.time()
             hist = _load_clan_history()
             synced_clans = set()
+            dead_set = _load_dead_accounts()
 
             for t in teams:
                 cid = str(t.get("clan_id") or "").strip()
@@ -4967,6 +5259,10 @@ async def _squad_watchdog_loop():
                     acc_id = str(a.get("account_id") or uid_s).strip()
                     pwd = str(a.get("password") or "").strip()
                     if not uid_s or not pwd:
+                        continue
+
+                    # Login-dead accounts are purged/replaced, never healed.
+                    if uid_s in dead_set or acc_id in dead_set:
                         continue
 
                     if bot_state.is_paused(uid_s) or bot_state.is_paused(acc_id):
@@ -5011,6 +5307,19 @@ async def _squad_watchdog_loop():
                         bot_state.account_workers[uid_s] = new_task
                         bot_state.update_status(acc_id, "CONNECTING", 0)
                         bot_state.log(f"[WATCHDOG] Auto-healed bot worker UID {uid_s} (Squad #{gid})", "warning")
+
+                # 3) Top up squads that lost a bot to purge (slot left empty
+                # because the pool was empty or the hourly cap was hit).
+                try:
+                    live_accs = [a for a in t.get("accounts", [])
+                                 if str(a.get("uid") or "") and str(a.get("uid")) not in dead_set]
+                    if cid.isdigit() and len(live_accs) < TEAM_BOTS and (now - _TOPUP_COOLDOWN.get(gid, 0.0)) >= 120.0:
+                        _TOPUP_COOLDOWN[gid] = now
+                        bot_state.log(f"[WATCHDOG] Squad #{gid} has {len(live_accs)}/{TEAM_BOTS} bots — topping up from pool", "warning")
+                        async with _purge_lock:
+                            await _insert_replacement(gid)
+                except Exception:
+                    pass
 
             await asyncio.sleep(45)
         except asyncio.CancelledError:
